@@ -10,9 +10,11 @@ export interface Settings {
   quality: 'low' | 'medium' | 'high';
   paper: string;
   hints: boolean;
+  /** '' = not chosen yet (follow the device's language) */
+  lang: string;
 }
 
-const DEFAULTS: Settings = { music: true, musicVolume: 0.5, sfx: true, sfxVolume: 0.8, track: 'auto', quality: 'medium', paper: 'white', hints: true };
+const DEFAULTS: Settings = { music: true, musicVolume: 0.5, sfx: true, sfxVolume: 0.8, track: 'auto', quality: 'medium', paper: 'white', hints: true, lang: '' };
 
 export const settings: Settings = { ...DEFAULTS, ...load<Partial<Settings>>('settings', {}) };
 

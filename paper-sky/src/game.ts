@@ -9,6 +9,7 @@
 import * as THREE from 'three';
 import { current, Sheet, type FoldMode, type V2 } from './fold/paper';
 import { clampKeel, isHalfDrag, isWingDrag, snapKeel, type WingPose } from './fold/wings';
+import { gridSnap } from './fold/snap';
 import { getRecipe, matchesStep, RECIPES, type PlaneFinish, type Recipe, type ShapeKind } from './fold/recipes';
 import { ENVS, GRAVITY_PRESETS, type Env } from './sim/env';
 import { buildPlane, Flight, planeNotes, SHEET_W, type PlaneModel } from './sim/plane';
@@ -20,14 +21,17 @@ import { Desk } from './render/desk';
 import { Sfx } from './core/sfx';
 import { MusicPlayer, TRACKS, type TrackId } from './core/music';
 import { bests, recordBest, settings, updateSettings } from './core/settings';
+import { applyLang, lang, LANGS, setLang, t, type Lang } from './core/i18n';
+import { cleanName, Garage, sheetFromDesign, type Design } from './core/garage';
 
-type Screen = 'home' | 'fold' | 'prep' | 'aim' | 'watch' | 'result';
+type Screen = 'home' | 'garage' | 'fold' | 'prep' | 'aim' | 'watch' | 'result';
 
 const FREE_PLANE: PlaneFinish = { keel: 0.12, dihedral: 8, tail: 8 };
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
-const fmtDist = (m: number) => (m < 100 ? m.toFixed(1) : Math.round(m).toString()) + ' m';
-const fmtTime = (s: number) => (s < 60 ? s.toFixed(1) + ' s' : `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`);
+const fmtDist = (m: number) => t('{n} m', { n: m < 100 ? m.toFixed(1) : Math.round(m).toString() });
+const fmtTime = (s: number) => (s < 60 ? t('{n} s', { n: s.toFixed(1) }) : `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`);
+const fmtCm = (sheetWidths: number) => t('{n} cm', { n: (sheetWidths * SHEET_W * 100).toFixed(1) });
 
 export class Game {
   private renderer: THREE.WebGLRenderer;
@@ -77,6 +81,17 @@ export class Game {
   private creaseDrag: number | null = null;
   private wingDrag: { a: V2; id: number } | null = null;
   private toastTimer = 0;
+
+  /** saved designs, on this device */
+  private garage = new Garage();
+  /** the garage design on the desk now, if it came from (or was saved to) the garage */
+  private designId: string | null = null;
+  /** the last result, so a design saved from the result screen keeps its best */
+  private lastResult: { score: number; env: string } | null = null;
+  /** what OK does in the name box */
+  private dialogOk: ((name: string) => void) | null = null;
+  /** garage card waiting for a second tap to delete */
+  private armedDelete: string | null = null;
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -134,6 +149,7 @@ export class Game {
     ui.addEventListener('input', (e) => this.onInput(e));
     ui.addEventListener('pointerdown', (e) => this.onUiDown(e));
 
+    applyLang();
     this.goHome();
     this.renderer.setAnimationLoop(() => this.frame());
   }
@@ -161,7 +177,7 @@ export class Game {
       return;
     }
     let id: TrackId = 'breeze';
-    if (this.screen !== 'home' && this.screen !== 'fold') {
+    if (this.screen !== 'home' && this.screen !== 'garage' && this.screen !== 'fold') {
       if (this.kind === 'boat') id = 'canal';
       else id = this.env.tod === 'night' ? 'neon' : 'rooftop';
     }
@@ -217,7 +233,7 @@ export class Game {
       if (bottom.left > w * 0.35 && bottom.width < w * 0.65) x1 = Math.min(x1, bottom.left);
       else y1 = Math.min(y1, bottom.top);
     }
-    if (y1 - y0 < h * 0.2 || x1 - x0 < w * 0.25 || this.screen === 'home' || this.screen === 'result') {
+    if (y1 - y0 < h * 0.2 || x1 - x0 < w * 0.25 || this.screen === 'home' || this.screen === 'garage' || this.screen === 'result') {
       this.cam.clearViewOffset();
       return;
     }
@@ -258,6 +274,28 @@ export class Game {
         return this.startFold(el.dataset.kind as ShapeKind, arg || null);
       case 'settings':
         return this.showSettings();
+      case 'garage':
+        return this.goGarage();
+      case 'lang':
+        return this.switchLang(arg as Lang);
+      case 'save':
+        return this.saveFlow();
+      case 'save-new':
+        return this.saveAsNew();
+      case 'save-update':
+        return this.saveChanges();
+      case 'dlg-ok':
+        return this.dialogConfirm();
+      case 'dlg-cancel':
+        return this.closeDialog();
+      case 'g-play':
+        return this.playDesign(arg);
+      case 'g-copy':
+        return this.copyDesign(arg);
+      case 'g-rename':
+        return this.renameDesign(arg);
+      case 'g-delete':
+        return this.deleteDesign(arg);
       case 'close-settings':
         return this.closeSettings();
       case 'undo':
@@ -275,7 +313,7 @@ export class Game {
       case 'layers':
         this.flap = !this.flap;
         this.refreshFold(false);
-        this.toast(this.flap ? 'Now a fold lifts only the flap you grab.' : 'Now a fold takes every layer under your finger.');
+        this.toast(this.flap ? t('Now a fold lifts only the flap you grab.') : t('Now a fold takes every layer under your finger.'));
         return;
       case 'refold':
         return this.backToFold();
@@ -328,7 +366,7 @@ export class Game {
       case 'dihedral':
       case 'tail':
         this.finish = { ...this.finish, [k]: v };
-        if (out) out.textContent = k === 'keel' ? `${(v * SHEET_W * 100).toFixed(1)} cm` : `${v}°`;
+        if (out) out.textContent = k === 'keel' ? fmtCm(v) : `${v}°`;
         this.rebuildPlane();
         this.renderNotes();
         return;
@@ -337,7 +375,7 @@ export class Game {
         if (out) out.textContent = `${v > 0 ? '+' : ''}${v}°`;
         return;
       case 'wind':
-        if (out) out.textContent = `${v.toFixed(1)} m/s`;
+        if (out) out.textContent = t('{n} m/s', { n: v.toFixed(1) });
         return this.labChange({ wind: v });
       case 'windDir':
         if (out) out.textContent = this.dirName(v);
@@ -346,7 +384,7 @@ export class Game {
         if (out) out.textContent = `${Math.round(v * 100)}%`;
         return this.labChange({ gusts: v });
       case 'current':
-        if (out) out.textContent = `${v.toFixed(2)} m/s`;
+        if (out) out.textContent = t('{n} m/s', { n: v.toFixed(2) });
         return this.labChange({ current: v });
       case 'rain':
         if (out) out.textContent = `${Math.round(v * 100)}%`;
@@ -383,34 +421,292 @@ export class Game {
       const keys = Object.keys(bests).filter((k) => k.startsWith(id + ':'));
       if (!keys.length) return '';
       const b = Math.max(...keys.map((k) => bests[k].score));
-      return `<span class="best">Best ${id.includes('boat') ? fmtTime(b) : fmtDist(b)}</span>`;
+      return `<span class="best">${t('Best {v}', { v: id.includes('boat') ? fmtTime(b) : fmtDist(b) })}</span>`;
     };
     const card = (r: Recipe) => `
       <button class="shape" data-act="start" data-kind="${r.kind}" data-arg="${r.id}" style="--c1:${r.colors[0]};--c2:${r.colors[1]}">
-        <b>${esc(r.name)}</b><small>${esc(r.blurb)}</small>${best(r.id)}
-        <i>${r.steps.length} folds</i>
+        <b>${esc(t(r.name))}</b><small>${esc(t(r.blurb))}</small>${best(r.id)}
+        <i>${t('{n} folds', { n: r.steps.length })}</i>
       </button>`;
     const planes = RECIPES.filter((r) => r.kind === 'plane');
     const boats = RECIPES.filter((r) => r.kind === 'boat');
     this.render(
       `<div class="home">
-        <h1>Paper <span>Sky</span></h1>
-        <p class="tag">One sheet of paper. Fold it, let go, and watch where it ends up.</p>
+        <h1>${t('Paper <span>Sky</span>')}</h1>
+        <p class="tag">${t('One sheet of paper. Fold it, let go, and watch where it ends up.')}</p>
+        <div class="home-top">
+          <button class="btn garage-btn" data-act="garage">${t('My garage')}<span class="count">${this.garage.count}</span></button>
+          ${this.langSwitch()}
+        </div>
         <div class="cols">
-          <section><h2>Fly it</h2><p class="sub">Thrown from the top of a ${TOWER.h} m tower, down the avenue.</p>
+          <section><h2>${t('Fly it')}</h2><p class="sub">${t('Thrown from the top of a {h} m tower, down the avenue.', { h: TOWER.h })}</p>
             <div class="shapes">${planes.map(card).join('')}
-              <button class="shape free" data-act="start" data-kind="plane" data-arg=""><b>Freestyle plane</b><small>Fold it any way you like. Nose-heavy? Lopsided? You'll see.</small>${best('free-plane')}<i>your folds</i></button>
+              <button class="shape free" data-act="start" data-kind="plane" data-arg=""><b>${t('Freestyle plane')}</b><small>${t("Fold it any way you like. Nose-heavy? Lopsided? You'll see.")}</small>${best('free-plane')}<i>${t('your folds')}</i></button>
             </div></section>
-          <section><h2>Float it</h2><p class="sub">Set down on the canal. How long before it sinks?</p>
+          <section><h2>${t('Float it')}</h2><p class="sub">${t('Set down on the canal. How long before it sinks?')}</p>
             <div class="shapes">${boats.map(card).join('')}
-              <button class="shape free" data-act="start" data-kind="boat" data-arg=""><b>Freestyle boat</b><small>Anything floats for a while. Proper hulls last longer.</small>${best('free-boat')}<i>your folds</i></button>
+              <button class="shape free" data-act="start" data-kind="boat" data-arg=""><b>${t('Freestyle boat')}</b><small>${t('Anything floats for a while. Proper hulls last longer.')}</small>${best('free-boat')}<i>${t('your folds')}</i></button>
             </div></section>
         </div>
-        <div class="home-foot"><button class="btn ghost" data-act="settings">Settings</button></div>
+        <div class="home-foot"><button class="btn ghost" data-act="settings">${t('Settings')}</button></div>
       </div>`,
       'menu',
     );
     this.pickTrack();
+  }
+
+  // ------------------------------------------------------------ language
+
+  private langSwitch(): string {
+    const now = lang();
+    return `<div class="lang-switch">${LANGS.map((l) => `<button class="btn tiny ${l.id === now ? 'on' : ''}" data-act="lang" data-arg="${l.id}" lang="${l.id}">${l.name}</button>`).join('')}</div>`;
+  }
+
+  private switchLang(l: Lang): void {
+    if (l !== 'en' && l !== 'ar') return;
+    const settingsOpen = !!this.$('#settings');
+    setLang(l);
+    if (this.screen === 'garage') this.goGarage();
+    else this.goHome();
+    if (settingsOpen) this.showSettings();
+  }
+
+  // ------------------------------------------------------------ garage
+
+  private designInput(name: string) {
+    return { name, kind: this.kind, recipeId: this.recipe?.id ?? null, offGuideAt: this.offGuideAt, ops: this.sheet.ops, finish: { ...this.finish }, paper: this.paper.id };
+  }
+
+  /** has the design on the desk changed since it was saved? */
+  private changedFrom(d: Design): boolean {
+    const now = this.designInput(d.name);
+    return d.kind !== now.kind || d.paper !== now.paper || JSON.stringify(d.ops) !== JSON.stringify(now.ops) || JSON.stringify(d.finish) !== JSON.stringify(now.finish);
+  }
+
+  private get currentDesign(): Design | null {
+    return this.designId ? (this.garage.get(this.designId) ?? null) : null;
+  }
+
+  private defaultName(): string {
+    if (this.guidedDone) return t(this.recipe!.name);
+    return this.kind === 'plane' ? t('My plane') : t('My boat');
+  }
+
+  /** the save part of the result screen */
+  private saveBoxHtml(): string {
+    const d = this.currentDesign;
+    if (!d) return `<button class="btn save" data-act="save-new">${t('Save to my garage')}</button>`;
+    if (!this.changedFrom(d)) return `<p class="saved">${t('Saved in your garage as “{name}”.', { name: esc(d.name) })}</p>`;
+    return `<p class="saved">${t('You changed “{name}”.', { name: esc(d.name) })}</p>
+      <div class="save-row"><button class="btn save" data-act="save-update">${t('Save changes')}</button><button class="btn save" data-act="save-new">${t('Save as new')}</button></div>`;
+  }
+
+  private refreshSaveBox(): void {
+    const box = this.$('#savebox');
+    if (box) box.innerHTML = this.saveBoxHtml();
+  }
+
+  /** the Save button on the tuning screen */
+  private saveFlow(): void {
+    const d = this.currentDesign;
+    if (!d) return this.saveAsNew();
+    if (!this.changedFrom(d)) {
+      this.toast(t('Already saved in your garage as “{name}”.', { name: d.name }));
+      return;
+    }
+    this.openDialog(t('Save “{name}”', { name: d.name }), '', '', null, [
+      ['save-update', t('Save changes')],
+      ['save-new', t('Save as new')],
+    ]);
+  }
+
+  private saveAsNew(): void {
+    const d = this.currentDesign;
+    const base = d ? t('{name} copy', { name: d.name }) : this.defaultName();
+    this.openDialog(t('Name your design'), this.garage.freeName(base), t('Save'), (name) => {
+      const best = this.screen === 'result' ? this.lastResult : null;
+      const { design, stored } = this.garage.add({ ...this.designInput(name), best });
+      this.designId = design.id;
+      this.toast(stored ? t('Saved to your garage as “{name}”.', { name: design.name }) : t('Saved for now, but this browser would not keep it after you close the game.'), 3200);
+      this.afterSave();
+    });
+  }
+
+  private saveChanges(): void {
+    const d = this.currentDesign;
+    if (!d) return this.saveAsNew();
+    this.closeDialog();
+    // a changed shape starts a fresh best; if you just tested it, that result is its best
+    const best = this.screen === 'result' ? this.lastResult : null;
+    const folds = JSON.stringify(d.ops) !== JSON.stringify(this.sheet.ops) || JSON.stringify(d.finish) !== JSON.stringify(this.finish);
+    this.garage.update(d.id, { ...this.designInput(d.name), ...(folds ? { best } : {}) });
+    this.toast(t('Saved the changes to “{name}”.', { name: d.name }));
+    this.afterSave();
+  }
+
+  private afterSave(): void {
+    this.refreshSaveBox();
+    if (this.screen === 'prep') {
+      const h = this.$('.prep h2');
+      if (h) h.textContent = this.shapeName;
+    }
+  }
+
+  /** a small box asking for a name (or offering a few choices) */
+  private openDialog(title: string, value: string, okLabel: string, ok: ((name: string) => void) | null, choices: [string, string][] = []): void {
+    this.closeDialog();
+    this.dialogOk = ok;
+    const el = document.createElement('div');
+    el.className = 'modal';
+    el.id = 'dlg';
+    el.innerHTML = `<div class="panel dialog">
+      <h2>${esc(title)}</h2>
+      ${ok ? `<input type="text" id="dname" maxlength="40" value="${esc(value)}" autocomplete="off" enterkeyhint="done">` : ''}
+      <div class="btn-col">
+        ${choices.map(([act, label]) => `<button class="btn" data-act="${act}">${esc(label)}</button>`).join('')}
+        ${ok ? `<button class="btn primary" data-act="dlg-ok">${esc(okLabel)}</button>` : ''}
+        <button class="btn ghost" data-act="dlg-cancel">${t('Cancel')}</button>
+      </div>
+    </div>`;
+    this.ui.appendChild(el);
+    const input = el.querySelector<HTMLInputElement>('#dname');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  private dialogConfirm(): void {
+    const input = this.$('#dname') as HTMLInputElement | null;
+    const ok = this.dialogOk;
+    if (!ok || !input) return;
+    const name = cleanName(input.value, '');
+    if (!name) {
+      input.focus();
+      return;
+    }
+    this.closeDialog();
+    ok(name);
+  }
+
+  private closeDialog(): void {
+    this.$('#dlg')?.remove();
+    this.dialogOk = null;
+  }
+
+  private goGarage(): void {
+    this.screen = 'garage';
+    this.armedDelete = null;
+    this.closeDialog();
+    this.clearCraft();
+    this.flight = this.voyage = null;
+    this.view.setLook('dusk', 0);
+    this.sfx.rain(0);
+    this.sfx.wind(0);
+    const list = this.garage.all();
+    const body = list.length
+      ? `<div class="gcards">${list.map((d) => this.designCard(d)).join('')}</div>`
+      : `<div class="panel g-empty"><p>${t('No saved designs yet.')}</p><p>${t('Fold a plane or a boat, test it, then tap “Save to my garage”.')}</p></div>`;
+    this.render(
+      `<div class="home garage">
+        <div class="g-head"><button class="btn ghost small" data-act="home">${t('‹ Home')}</button><h1>${t('My garage')}</h1><span></span></div>
+        <p class="tag">${t('Your saved designs. Fly or float one again, or copy it to change it.')}</p>
+        ${body}
+      </div>`,
+      'menu',
+    );
+    this.pickTrack();
+  }
+
+  private designCard(d: Design): string {
+    const recipe = d.recipeId ? getRecipe(d.recipeId) : undefined;
+    const folds = d.ops.filter((o) => o.t === 'fold').length;
+    const kind = d.kind === 'plane' ? t('Plane') : t('Boat');
+    const from = recipe && d.offGuideAt < 0 ? t(recipe.name) : t('freestyle');
+    const best = d.best ? t('Best {v}', { v: d.kind === 'plane' ? fmtDist(d.best.score) : fmtTime(d.best.score) }) : t('Not tested yet');
+    const armed = this.armedDelete === d.id;
+    return `<div class="gcard" data-id="${d.id}">
+      ${this.thumb(d)}
+      <div class="g-info"><b>${esc(d.name)}</b><small>${kind} · ${folds === 1 ? t('1 fold') : t('{n} folds', { n: folds })} · ${esc(from)}</small><small class="best">${best}</small></div>
+      <div class="g-acts">
+        <button class="btn primary small" data-act="g-play" data-arg="${d.id}">${d.kind === 'plane' ? t('Fly it') : t('Float it')}</button>
+        <button class="btn small" data-act="g-copy" data-arg="${d.id}">${t('Copy and change')}</button>
+        <button class="btn small ghost" data-act="g-rename" data-arg="${d.id}">${t('Rename')}</button>
+        <button class="btn small ghost ${armed ? 'danger' : ''}" data-act="g-delete" data-arg="${d.id}">${armed ? t('Tap again to delete') : t('Delete')}</button>
+      </div>
+    </div>`;
+  }
+
+  /** a little top view of the folded sheet */
+  private thumb(d: Design): string {
+    const paper = PAPERS.find((p) => p.id === d.paper) ?? PAPERS[0];
+    let polys = '';
+    try {
+      const facets = [...sheetFromDesign(d).facets].sort((a, b) => a.layer - b.layer);
+      polys = facets.map((f) => `<polygon points="${current(f).map((p) => `${p[0].toFixed(3)},${(-p[1]).toFixed(3)}`).join(' ')}"/>`).join('');
+    } catch {
+      polys = '';
+    }
+    return `<svg class="g-thumb" viewBox="-0.8 -0.8 1.6 1.6" aria-hidden="true"><g fill="${paper.color}" stroke="${paper.ink}" stroke-width="0.012" stroke-linejoin="round">${polys}</g></svg>`;
+  }
+
+  /** put a saved design on the desk (folds, touches and paper) */
+  private loadDesign(d: Design): void {
+    this.kind = d.kind;
+    this.recipe = d.recipeId ? (getRecipe(d.recipeId) ?? null) : null;
+    this.offGuideAt = this.recipe ? d.offGuideAt : -1;
+    this.sheet = sheetFromDesign(d);
+    this.finish = { ...d.finish };
+    this.env = { ...ENVS[0] };
+    this.model = null;
+    this.boat = null;
+    this.applyPaper(d.paper);
+    this.designId = d.id;
+  }
+
+  private playDesign(id: string): void {
+    const d = this.garage.get(id);
+    if (!d) return;
+    this.loadDesign(d);
+    this.goPrep();
+  }
+
+  private copyDesign(id: string): void {
+    const d = this.garage.get(id);
+    if (!d) return;
+    this.openDialog(t('Name the copy'), this.garage.freeName(t('{name} copy', { name: d.name })), t('Copy'), (name) => {
+      const c = this.garage.clone(id, name);
+      if (!c) return;
+      this.loadDesign(c);
+      this.backToFold();
+      this.toast(t('Copied as “{name}”. Change the folds, then save it.', { name: c.name }), 3800);
+    });
+  }
+
+  private renameDesign(id: string): void {
+    const d = this.garage.get(id);
+    if (!d) return;
+    this.openDialog(t('Rename'), d.name, t('Save'), (name) => {
+      this.garage.rename(id, name);
+      this.goGarage();
+    });
+  }
+
+  private deleteDesign(id: string): void {
+    if (this.armedDelete !== id) {
+      this.armedDelete = id;
+      for (const b of this.ui.querySelectorAll<HTMLElement>('[data-act=g-delete]')) {
+        const on = b.dataset.arg === id;
+        b.classList.toggle('danger', on);
+        b.textContent = on ? t('Tap again to delete') : t('Delete');
+      }
+      return;
+    }
+    const d = this.garage.get(id);
+    this.garage.remove(id);
+    if (this.designId === id) this.designId = null;
+    this.goGarage();
+    if (d) this.toast(t('Deleted “{name}”.', { name: d.name }));
   }
 
   // ------------------------------------------------------------ settings
@@ -419,17 +715,18 @@ export class Game {
     const el = document.createElement('div');
     el.className = 'modal';
     el.id = 'settings';
-    const tracks = [`<option value="auto">Each screen picks</option>`, ...TRACKS.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`)];
+    const tracks = [`<option value="auto">${t('Each screen picks')}</option>`, ...TRACKS.map((tr) => `<option value="${tr.id}">${esc(t(tr.name))}</option>`)];
     el.innerHTML = `<div class="panel settings">
-      <h2>Settings</h2>
-      <label class="row"><span>Music</span><input type="checkbox" data-in="music" ${settings.music ? 'checked' : ''}></label>
-      <label class="row"><span>Music volume</span><input type="range" min="0" max="1" step="0.05" value="${settings.musicVolume}" data-in="musicVolume"></label>
-      <label class="row"><span>Tune</span><select data-in="track">${tracks.join('')}</select></label>
-      <label class="row"><span>Sounds</span><input type="checkbox" data-in="sfx" ${settings.sfx ? 'checked' : ''}></label>
-      <label class="row"><span>Sound volume</span><input type="range" min="0" max="1" step="0.05" value="${settings.sfxVolume}" data-in="sfxVolume"></label>
-      <label class="row"><span>Graphics</span><select data-in="quality"><option value="low">Fast</option><option value="medium">Balanced</option><option value="high">Sharp</option></select></label>
-      <p class="note">All music and sounds are made live in your browser.</p>
-      <button class="btn primary" data-act="close-settings">Done</button>
+      <h2>${t('Settings')}</h2>
+      <div class="row"><span>${t('Language')}</span>${this.langSwitch()}</div>
+      <label class="row"><span>${t('Music')}</span><input type="checkbox" data-in="music" ${settings.music ? 'checked' : ''}></label>
+      <label class="row"><span>${t('Music volume')}</span><input type="range" min="0" max="1" step="0.05" value="${settings.musicVolume}" data-in="musicVolume"></label>
+      <label class="row"><span>${t('Tune')}</span><select data-in="track">${tracks.join('')}</select></label>
+      <label class="row"><span>${t('Sounds')}</span><input type="checkbox" data-in="sfx" ${settings.sfx ? 'checked' : ''}></label>
+      <label class="row"><span>${t('Sound volume')}</span><input type="range" min="0" max="1" step="0.05" value="${settings.sfxVolume}" data-in="sfxVolume"></label>
+      <label class="row"><span>${t('Graphics')}</span><select data-in="quality"><option value="low">${t('Fast')}</option><option value="medium">${t('Balanced')}</option><option value="high">${t('Sharp')}</option></select></label>
+      <p class="note">${t('All music and sounds are made live in your browser.')}</p>
+      <button class="btn primary" data-act="close-settings">${t('Done')}</button>
     </div>`;
     this.ui.appendChild(el);
     (el.querySelector('[data-in=track]') as HTMLSelectElement).value = settings.track;
@@ -446,12 +743,13 @@ export class Game {
     this.kind = kind;
     this.recipe = recipeId ? (getRecipe(recipeId) ?? null) : null;
     this.offGuideAt = -1;
+    this.designId = null;
     this.sheet = new Sheet();
     this.finish = { ...(this.recipe?.finish ?? FREE_PLANE) };
     this.env = { ...ENVS[0] };
     this.backToFold();
-    if (this.recipe) this.toast('Drag from the orange ring along the arrow, or tap "Show me".', 4000);
-    else this.toast('Grab any point of the paper and drag it to where it should land.', 4000);
+    if (this.recipe) this.toast(t('Drag from the orange ring along the arrow, or tap "Show me".'), 4000);
+    else this.toast(t('Grab any point of the paper and drag it to where it should land.'), 4000);
   }
 
   private backToFold(): void {
@@ -463,20 +761,20 @@ export class Game {
     this.flight = this.voyage = null;
     this.sfx.wind(0);
     this.sfx.rain(0);
-    const papers = PAPERS.map((p) => `<button class="chip ${p.id === this.paper.id ? 'on' : ''}" data-act="paper" data-arg="${p.id}" title="${esc(p.name)}" style="--chip:${p.color}"></button>`).join('');
+    const papers = PAPERS.map((p) => `<button class="chip ${p.id === this.paper.id ? 'on' : ''}" data-act="paper" data-arg="${p.id}" title="${esc(t(p.name))}" style="--chip:${p.color}"></button>`).join('');
     this.render(
       `<div class="fold-top">
-        <button class="btn ghost small" data-act="home">‹ Home</button>
+        <button class="btn ghost small" data-act="home">${t('‹ Home')}</button>
         <div class="fold-title"><b id="ftitle"></b><span id="fstep"></span></div>
       </div>
       <div class="fold-bottom">
         <div class="tools">
-          <button class="btn small" data-act="undo" id="undo">Undo</button>
-          <button class="btn small" data-act="flip" id="flip">Turn over</button>
-          <button class="btn small" data-act="reset">Start over</button>
+          <button class="btn small" data-act="undo" id="undo">${t('Undo')}</button>
+          <button class="btn small" data-act="flip" id="flip">${t('Turn over')}</button>
+          <button class="btn small" data-act="reset">${t('Start over')}</button>
           <button class="btn small" data-act="layers" id="layers"></button>
-          <button class="btn small" data-act="showme" id="showme">Show me</button>
-          <button class="btn primary" data-act="done-fold" id="donefold">Done</button>
+          <button class="btn small" data-act="showme" id="showme">${t('Show me')}</button>
+          <button class="btn primary" data-act="done-fold" id="donefold">${t('Done')}</button>
         </div>
         <div class="papers">${papers}</div>
       </div>`,
@@ -502,8 +800,10 @@ export class Game {
   }
 
   private get shapeName(): string {
-    if (this.guidedDone) return this.recipe!.name;
-    return this.kind === 'plane' ? 'Your plane' : 'Your boat';
+    const d = this.designId ? this.garage.get(this.designId) : null;
+    if (d) return d.name;
+    if (this.guidedDone) return t(this.recipe!.name);
+    return this.kind === 'plane' ? t('Your plane') : t('Your boat');
   }
 
   private refreshFold(drawSheet = true): void {
@@ -517,20 +817,23 @@ export class Game {
       st = this.$('#fstep');
     const n = this.sheet.steps;
     const plane = this.kind === 'plane';
-    if (title) title.textContent = this.recipe ? this.recipe.name : plane ? 'Freestyle plane' : 'Freestyle boat';
+    const design = this.designId ? this.garage.get(this.designId) : null;
+    if (title) title.textContent = design ? design.name : this.recipe ? t(this.recipe.name) : plane ? t('Freestyle plane') : t('Freestyle boat');
     if (st) {
-      const cm = `${(this.finish.keel * SHEET_W * 100).toFixed(1)} cm`;
-      if (ws === 'crease') st.textContent = `Wings: drag an orange line to choose where the wings fold (${cm} from the middle). Then drag across to fold it in half.`;
-      else if (ws === 'half') st.textContent = 'Folded in half. Now drag outwards to fold the wings down.';
-      else if (ws === 'wings') st.textContent = 'A plane! Take it to the roof.';
-      else if (step) st.textContent = `Fold ${n + 1} of ${this.recipe!.steps.length}: ${step.text}`;
-      else if (this.guidedDone) st.textContent = plane ? 'Flat folds done! Now fold it in half and make the wings.' : 'A hat! Open it up and take it to the canal.';
-      else if (this.recipe) st.textContent = `Off the guide (${n} folds). Undo to get back on it, or carry on freestyle.`;
-      else st.textContent = n ? `${n} fold${n > 1 ? 's' : ''}. Keep going, or ${plane ? 'make the wings' : 'tap Done'}.` : 'Drag a point of the paper to where it should land.';
+      const cm = fmtCm(this.finish.keel);
+      if (ws === 'crease') st.textContent = t('Wings: drag an orange line to choose where the wings fold ({cm} from the middle). Then drag across to fold it in half.', { cm });
+      else if (ws === 'half') st.textContent = t('Folded in half. Now drag outwards to fold the wings down.');
+      else if (ws === 'wings') st.textContent = t('A plane! Take it to the roof.');
+      else if (step) st.textContent = t('Fold {n} of {total}: {text}', { n: n + 1, total: this.recipe!.steps.length, text: t(step.text) });
+      else if (this.guidedDone) st.textContent = plane ? t('Flat folds done! Now fold it in half and make the wings.') : t('A hat! Open it up and take it to the canal.');
+      else if (this.recipe) st.textContent = t('Off the guide ({n} folds). Undo to get back on it, or carry on freestyle.', { n });
+      else if (!n) st.textContent = t('Drag a point of the paper to where it should land.');
+      else if (n === 1) st.textContent = plane ? t('1 fold. Keep going, or make the wings.') : t('1 fold. Keep going, or tap Done.');
+      else st.textContent = plane ? t('{n} folds. Keep going, or make the wings.', { n }) : t('{n} folds. Keep going, or tap Done.', { n });
     }
     const done = this.$('#donefold');
     if (done) {
-      done.textContent = !plane ? 'To the canal ›' : ws === 'crease' ? 'Fold in half ›' : ws === 'half' ? 'Fold the wings ›' : ws === 'wings' ? 'To the roof ›' : 'Make the wings ›';
+      done.textContent = !plane ? t('To the canal ›') : ws === 'crease' ? t('Fold in half ›') : ws === 'half' ? t('Fold the wings ›') : ws === 'wings' ? t('To the roof ›') : t('Make the wings ›');
       done.classList.toggle('pulse', ws === 'wings' || (!ws && this.guidedDone));
       if (!ws && this.recipe && !this.guidedDone && this.offGuideAt < 0) done.setAttribute('disabled', '');
       else done.removeAttribute('disabled');
@@ -540,14 +843,14 @@ export class Game {
     const undo = this.$('#undo');
     if (undo) {
       (undo as HTMLButtonElement).disabled = !ws && n === 0;
-      undo.textContent = ws ? 'Back' : 'Undo';
+      undo.textContent = ws ? t('Back') : t('Undo');
     }
     const flip = this.$('#flip');
     if (flip) flip.style.display = ws ? 'none' : '';
     const layers = this.$('#layers');
     if (layers) {
       layers.style.display = ws ? 'none' : '';
-      layers.textContent = this.flap ? 'Fold: top flap' : 'Fold: all layers';
+      layers.textContent = this.flap ? t('Fold: top flap') : t('Fold: all layers');
       layers.classList.toggle('on', this.flap);
     }
     this.fitView();
@@ -570,7 +873,7 @@ export class Game {
 
   private enterWings(): void {
     if (this.sheet.bounds().maxX < 0.02 || this.sheet.bounds().minX > -0.02) {
-      this.toast('Your folds already sit on one side of the middle, so it is ready as it is.');
+      this.toast(t('Your folds already sit on one side of the middle, so it is ready as it is.'));
       return this.goPrep();
     }
     this.wingStage = 'crease';
@@ -653,14 +956,20 @@ export class Game {
     this.refreshFold();
   }
 
-  private setPaper(id: string): void {
+  private applyPaper(id: string): boolean {
     const p = PAPERS.find((x) => x.id === id);
-    if (!p) return;
+    if (!p) return false;
+    if (p.id === this.paper.id) return true;
     this.paper = p;
     updateSettings({ paper: id });
     this.mat.dispose();
     this.mat = paperMaterial(p);
     this.desk.setMaterial(this.mat);
+    return true;
+  }
+
+  private setPaper(id: string): void {
+    if (!this.applyPaper(id)) return;
     for (const c of this.ui.querySelectorAll('.chip')) c.classList.toggle('on', (c as HTMLElement).dataset.arg === id);
     if (this.wingStage === 'half' || this.wingStage === 'wings') this.desk.showWings(this.sheet.facets, this.wingPose(1, this.wingStage === 'wings' ? 1 : 0));
     this.refreshFold();
@@ -677,14 +986,14 @@ export class Game {
     }
     if (step && !onGuide) {
       this.offGuideAt = before;
-      this.toast('That fold is off the guide. Undo to get back on it, or keep going freestyle.', 3800);
+      this.toast(t('That fold is off the guide. Undo to get back on it, or keep going freestyle.'), 3800);
     }
     this.sfx.fold();
     this.desk.animateFold(this.sheet.facets, res, () => {
       this.refreshFold();
       if (this.guidedDone) {
         this.sfx.chime(true);
-        this.toast(this.kind === 'plane' ? `Flat folds done! Tap "Make the wings" to fold it in half.` : 'Paper boat ready!');
+        this.toast(this.kind === 'plane' ? t('Flat folds done! Tap "Make the wings" to fold it in half.') : t('Paper boat ready!'));
       }
     });
     this.refreshFold(false);
@@ -733,15 +1042,24 @@ export class Game {
     const p = this.desk.pick(...this.ndc(e));
     if (!p) return;
     if (this.wingStage) {
-      if (this.wingStage === 'crease' && Math.abs(Math.abs(p[0]) - this.finish.keel) < 0.05) this.creaseDrag = e.pointerId;
+      if (this.wingStage === 'crease' && Math.abs(Math.abs(p[0]) - this.finish.keel) < 0.05) {
+        this.creaseDrag = e.pointerId;
+        this.desk.showGrid(true);
+      }
       else if (this.wingStage !== 'wings') this.wingDrag = { a: p, id: e.pointerId };
       e.preventDefault();
       return;
     }
     const step = this.guideStep;
-    const a = this.snap(p, 0.06, step ? [step.a] : []);
+    let a = this.snap(p, 0.06, step ? [step.a] : []);
+    if (a === p) {
+      // no corner or edge nearby: settle on the 5% grid if that is still on the paper
+      const g = gridSnap(p);
+      if (this.sheet.covers(g)) a = g;
+    }
     if (!this.sheet.covers(p) && a === p) return;
     this.drag = { a, b: null, id: e.pointerId };
+    this.desk.showGrid(true);
     this.sfx.crinkle();
     e.preventDefault();
   }
@@ -762,8 +1080,9 @@ export class Game {
     const p = this.desk.pick(...this.ndc(e));
     if (!p) return;
     const step = this.guideStep;
-    let b = this.snap(p, 0.05, step && matchesStep(step, this.drag.a, p) ? [step.b] : []);
-    if (b === p && Math.abs(p[0]) < 0.03) b = [0, p[1]]; // the centre line
+    // the guide's target first, then corners and edge middles of the paper, then the 5% grid
+    let b = this.snap(p, 0.035, step && matchesStep(step, this.drag.a, p) ? [step.b] : []);
+    if (b === p) b = gridSnap(p);
     const a = this.drag.a;
     if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.03) {
       this.drag.b = null;
@@ -782,6 +1101,7 @@ export class Game {
   private onUp(e: PointerEvent): void {
     if (this.creaseDrag !== null && e.pointerId === this.creaseDrag) {
       this.creaseDrag = null;
+      this.desk.showGrid(false);
       this.sfx.click();
       return;
     }
@@ -793,12 +1113,13 @@ export class Game {
       if (this.wingStage === 'crease' && isHalfDrag(a, b)) this.foldHalf();
       else if (this.wingStage === 'half' && isWingDrag(a, b)) this.foldWings();
       else if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 0.05)
-        this.toast(this.wingStage === 'crease' ? 'Drag from one side right across the middle to fold it in half.' : 'Drag from the middle outwards to fold the wings down.');
+        this.toast(this.wingStage === 'crease' ? t('Drag from one side right across the middle to fold it in half.') : t('Drag from the middle outwards to fold the wings down.'));
       return;
     }
     if (!this.drag || e.pointerId !== this.drag.id) return;
     const { a, b } = this.drag;
     this.drag = null;
+    this.desk.showGrid(false);
     this.desk.showGhost(null, null);
     if (!b) return;
     const step = this.guideStep;
@@ -810,6 +1131,7 @@ export class Game {
     this.drag = null;
     this.creaseDrag = null;
     this.wingDrag = null;
+    this.desk.showGrid(false);
     this.desk.showGhost(null, null);
     this.charging = null;
   }
@@ -882,45 +1204,50 @@ export class Game {
 
   private dirName(d: number): string {
     const a = ((d % 360) + 360) % 360;
-    const names = ['tailwind', 'from the left', 'headwind', 'from the right'];
-    return `${Math.round(a)}° ${names[Math.round(a / 90) % 4]}`;
+    return `${Math.round(a)}° ${this.dirWord(d)}`;
+  }
+
+  private dirWord(d: number): string {
+    const a = ((d % 360) + 360) % 360;
+    const names = [t('tailwind'), t('from the left'), t('headwind'), t('from the right')];
+    return names[Math.round(a / 90) % 4];
   }
 
   private renderPrep(): void {
     const plane = this.kind === 'plane';
     const f = this.finish;
     const envCards = ENVS.map(
-      (e) => `<button class="envc ${e.id === this.env.id ? 'on' : ''} tod-${e.tod}" data-act="env" data-arg="${e.id}"><b>${esc(e.name)}</b><small>${esc(e.desc)}</small></button>`,
+      (e) => `<button class="envc ${e.id === this.env.id ? 'on' : ''} tod-${e.tod}" data-act="env" data-arg="${e.id}"><b>${esc(t(e.name))}</b><small>${esc(t(e.desc))}</small></button>`,
     ).join('');
     const sl = (k: string, label: string, min: number, max: number, step: number, v: number, shown: string) =>
       `<label class="sl"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-in="${k}"><output>${shown}</output></label>`;
     const tune = plane
-      ? `<div class="tune"><h3>Finishing touches</h3>
-          ${sl('keel', 'Keel depth', 0.04, 0.22, 0.01, f.keel, `${(f.keel * SHEET_W * 100).toFixed(1)} cm`)}
-          ${sl('dihedral', 'Wing angle', -10, 30, 1, f.dihedral, `${f.dihedral}°`)}
-          ${sl('tail', 'Tail bend', -10, 25, 1, f.tail, `${f.tail}°`)}
-          ${this.recipe?.finish && this.guidedDone ? `<button class="btn tiny ghost" data-act="recommend">Use the recommended touches</button>` : ''}
+      ? `<div class="tune"><h3>${t('Finishing touches')}</h3>
+          ${sl('keel', t('Keel depth'), 0.04, 0.22, 0.01, f.keel, fmtCm(f.keel))}
+          ${sl('dihedral', t('Wing angle'), -10, 30, 1, f.dihedral, `${f.dihedral}°`)}
+          ${sl('tail', t('Tail bend'), -10, 25, 1, f.tail, `${f.tail}°`)}
+          ${this.recipe?.finish && this.guidedDone ? `<button class="btn tiny ghost" data-act="recommend">${t('Use the recommended touches')}</button>` : ''}
         </div>`
       : '';
     const e = this.env;
-    const lab = `<div class="lab"><button class="lab-head" data-act="lab-toggle">Weather lab ▾</button><div class="lab-body">
-        ${sl('wind', 'Wind', 0, 9, 0.1, e.wind, `${e.wind.toFixed(1)} m/s`)}
-        ${sl('windDir', 'Wind blows', 0, 359, 1, e.windDir, this.dirName(e.windDir))}
-        ${sl('gusts', 'Gusts', 0, 1, 0.05, e.gusts, `${Math.round(e.gusts * 100)}%`)}
-        ${plane ? `<div class="sl"><span>Gravity</span><div class="seg">${GRAVITY_PRESETS.map((g) => `<button class="btn tiny ${Math.abs(g.g - e.gravity) < 0.01 ? 'on' : ''}" data-act="gravity" data-arg="${g.id}">${g.name}</button>`).join('')}</div></div>` : ''}
-        ${!plane ? sl('current', 'Canal current', 0, 1.2, 0.05, e.current, `${e.current.toFixed(2)} m/s`) : ''}
-        ${!plane ? sl('rain', 'Rain', 0, 1, 0.05, e.rain, `${Math.round(e.rain * 100)}%`) : ''}
+    const lab = `<div class="lab"><button class="lab-head" data-act="lab-toggle">${t('Weather lab ▾')}</button><div class="lab-body">
+        ${sl('wind', t('Wind'), 0, 9, 0.1, e.wind, t('{n} m/s', { n: e.wind.toFixed(1) }))}
+        ${sl('windDir', t('Wind blows'), 0, 359, 1, e.windDir, this.dirName(e.windDir))}
+        ${sl('gusts', t('Gusts'), 0, 1, 0.05, e.gusts, `${Math.round(e.gusts * 100)}%`)}
+        ${plane ? `<div class="sl"><span>${t('Gravity')}</span><div class="seg">${GRAVITY_PRESETS.map((g) => `<button class="btn tiny ${Math.abs(g.g - e.gravity) < 0.01 ? 'on' : ''}" data-act="gravity" data-arg="${g.id}">${t(g.name)}</button>`).join('')}</div></div>` : ''}
+        ${!plane ? sl('current', t('Canal current'), 0, 1.2, 0.05, e.current, t('{n} m/s', { n: e.current.toFixed(2) })) : ''}
+        ${!plane ? sl('rain', t('Rain'), 0, 1, 0.05, e.rain, `${Math.round(e.rain * 100)}%`) : ''}
       </div></div>`;
     this.render(
-      `<div class="prep-top"><button class="btn ghost small" data-act="refold">‹ Fold again</button><button class="btn ghost small" data-act="home">Home</button></div>
+      `<div class="prep-top"><button class="btn ghost small" data-act="refold">${t('‹ Fold again')}</button><button class="btn ghost small" data-act="save">${t('Save')}</button><button class="btn ghost small" data-act="home">${t('Home')}</button></div>
       <div class="prep panel">
         <h2>${esc(this.shapeName)}</h2>
         <ul class="notes" id="notes"></ul>
         ${tune}
-        <h3>Weather</h3>
+        <h3>${t('Weather')}</h3>
         <div class="envs">${envCards}</div>
         ${lab}
-        <button class="btn primary big" data-act="go-aim">${plane ? 'Go to the edge ›' : 'Down to the water ›'}</button>
+        <button class="btn primary big" data-act="go-aim">${plane ? t('Go to the edge ›') : t('Down to the water ›')}</button>
       </div>`,
       'prep-screen',
     );
@@ -933,19 +1260,19 @@ export class Game {
     let items: { tone: string; text: string }[] = [];
     if (this.kind === 'plane' && this.model) {
       const m = this.model;
-      items = planeNotes(m).map((n) => ({ tone: n.tone, text: n.text }));
-      items.unshift({ tone: 'info', text: `Wingspan ${(m.span * 100).toFixed(1)} cm, wing area ${Math.round(m.wingArea * 1e4)} cm²` });
+      items = planeNotes(m).map((n) => ({ tone: n.tone, text: t(n.text) }));
+      items.unshift({ tone: 'info', text: t('Wingspan {span} cm, wing area {area} cm²', { span: (m.span * 100).toFixed(1), area: Math.round(m.wingArea * 1e4) }) });
     } else if (this.boat) {
       const b = this.boat;
       const pct = Math.round(b.quality * 100);
       if (b.isBoat) {
-        items.push({ tone: pct > 85 ? 'good' : 'warn', text: `A proper paper boat (${pct}% neat). ${pct > 85 ? 'Tight folds leak slowly.' : 'Loose folds let water seep in sooner.'}` });
-        items.push({ tone: 'info', text: `Hull ${(b.L * 100).toFixed(1)} cm long, ${(b.B * 100).toFixed(1)} cm wide, ${(b.D * 100).toFixed(1)} cm deep` });
+        items.push({ tone: pct > 85 ? 'good' : 'warn', text: pct > 85 ? t('A proper paper boat ({pct}% neat). Tight folds leak slowly.', { pct }) : t('A proper paper boat ({pct}% neat). Loose folds let water seep in sooner.', { pct }) });
+        items.push({ tone: 'info', text: t('Hull {l} cm long, {b} cm wide, {d} cm deep', { l: (b.L * 100).toFixed(1), b: (b.B * 100).toFixed(1), d: (b.D * 100).toFixed(1) }) });
       } else {
-        items.push({ tone: 'bad', text: 'This is not a boat shape, so it floats like a flat raft: low sides, water gets on fast.' });
-        items.push({ tone: 'info', text: 'For a real hull, follow the Paper Boat folds.' });
+        items.push({ tone: 'bad', text: t('This is not a boat shape, so it floats like a flat raft: low sides, water gets on fast.') });
+        items.push({ tone: 'info', text: t('For a real hull, follow the Paper Boat folds.') });
       }
-      if (Math.abs(b.offset) > 0.004) items.push({ tone: 'warn', text: 'Heavier on one side, it will list.' });
+      if (Math.abs(b.offset) > 0.004) items.push({ tone: 'warn', text: t('Heavier on one side, it will list.') });
     }
     ul.innerHTML = items.map((i) => `<li class="${i.tone}">${esc(i.text)}</li>`).join('');
   }
@@ -990,12 +1317,12 @@ export class Game {
     const plane = this.kind === 'plane';
     const best = bests[`${this.shapeId}:${this.env.id}`];
     this.render(
-      `<div class="prep-top"><button class="btn ghost small" data-act="adjust">‹ Back</button><div class="envtag">${esc(this.env.name)} · wind ${this.env.wind.toFixed(1)} m/s ${this.dirName(this.env.windDir).split(' ').slice(1).join(' ')}${best ? ` · best ${plane ? fmtDist(best.score) : fmtTime(best.score)}` : ''}</div></div>
+      `<div class="prep-top"><button class="btn ghost small" data-act="adjust">${t('‹ Back')}</button><div class="envtag">${esc(t(this.env.name))} · ${t('wind {n} m/s', { n: this.env.wind.toFixed(1) })} ${this.dirWord(this.env.windDir)}${best ? ` · ${t('best {v}', { v: plane ? fmtDist(best.score) : fmtTime(best.score) })}` : ''}</div></div>
       <div class="aim">
-        <label class="sl angle"><span>${plane ? 'Throw angle' : 'Push angle'}</span><input type="range" min="${plane ? -20 : -30}" max="${plane ? 30 : 30}" step="1" value="${plane ? this.aimAngle : 0}" data-in="angle"><output>${plane ? (this.aimAngle > 0 ? '+' : '') + this.aimAngle : 0}°</output></label>
+        <label class="sl angle"><span>${plane ? t('Throw angle') : t('Push angle')}</span><input type="range" min="${plane ? -20 : -30}" max="${plane ? 30 : 30}" step="1" value="${plane ? this.aimAngle : 0}" data-in="angle"><output>${plane ? (this.aimAngle > 0 ? '+' : '') + this.aimAngle : 0}°</output></label>
         <div class="power"><div class="power-fill" id="pfill"></div></div>
-        <button class="btn primary huge" id="hold">${plane ? 'Hold to throw' : 'Hold to push'}</button>
-        <p class="hint">${plane ? 'Hold longer for a harder throw. Space works too. After you let go, you can only watch.' : 'Hold for a stronger push. After you let go, you can only watch.'}</p>
+        <button class="btn primary huge" id="hold">${plane ? t('Hold to throw') : t('Hold to push')}</button>
+        <p class="hint">${plane ? t('Hold longer for a harder throw. Space works too. After you let go, you can only watch.') : t('Hold for a stronger push. After you let go, you can only watch.')}</p>
       </div>`,
       'aim-screen',
     );
@@ -1040,6 +1367,9 @@ export class Game {
       e.preventDefault();
       if (down && !e.repeat) this.startCharge();
       else if (!down) this.release();
+    } else if (down && this.$('#dlg')) {
+      if (e.key === 'Enter') this.dialogConfirm();
+      else if (e.key === 'Escape') this.closeDialog();
     } else if (e.code === 'Escape' && down) {
       if (this.$('#settings')) this.closeSettings();
       else if (this.screen === 'fold') this.goHome();
@@ -1072,13 +1402,13 @@ export class Game {
     }
     this.render(
       `<div class="watch-top">
-        <div class="readout"><span class="lbl" id="w-l1">DISTANCE</span><b id="w-d">0 m</b><small id="w-s"></small></div>
+        <div class="readout"><span class="lbl" id="w-l1">${t('DISTANCE')}</span><b id="w-d">${fmtDist(0)}</b><small id="w-s"></small></div>
         <div class="wind" id="w-wind"><div class="arrow" id="w-arrow">➤</div><small id="w-ws"></small></div>
       </div>
       <div class="watch-bottom">
         <button class="btn small" data-act="cam" id="w-cam"></button>
         <button class="btn small" data-act="speed" id="w-speed"></button>
-        <button class="btn small ghost" data-act="skip">Skip to the end</button>
+        <button class="btn small ghost" data-act="skip">${t('Skip to the end')}</button>
       </div>
       <div class="banner" id="w-banner"></div>`,
       'watch-screen',
@@ -1087,11 +1417,11 @@ export class Game {
   }
 
   private updateWatchButtons(): void {
-    const names = this.kind === 'plane' ? ['Chase camera', 'Side camera', 'Tower camera'] : ['Follow camera', 'Side camera', 'Bridge camera'];
+    const names = (this.kind === 'plane' ? ['Chase camera', 'Side camera', 'Tower camera'] : ['Follow camera', 'Side camera', 'Bridge camera']).map((n) => t(n));
     const c = this.$('#w-cam'),
       s = this.$('#w-speed');
     if (c) c.textContent = names[this.camMode];
-    if (s) s.textContent = this.simSpeed === 0.5 ? 'Slow motion' : `Speed ×${this.simSpeed}`;
+    if (s) s.textContent = this.simSpeed === 0.5 ? t('Slow motion') : t('Speed ×{n}', { n: this.simSpeed });
   }
 
   private skip(): void {
@@ -1106,28 +1436,31 @@ export class Game {
   private outcomeText(): { head: string; sub: string; good: boolean } {
     if (this.flight) {
       const f = this.flight;
-      const hit = f.hits ? ` after bumping into a building${f.hits > 1 ? ` ${f.hits} times` : ''}` : '';
+      const hit = !f.hits ? '' : f.hits === 1 ? t('It bumped into a building on the way.') : t('It bumped into buildings {n} times on the way.', { n: f.hits });
+      const sub = (s: string) => (hit ? `${s} ${hit}` : s);
       switch (f.outcome) {
         case 'roof':
-          return { head: 'Landed on a roof', sub: `It settled on top of a building${hit}.`, good: f.dist > 40 };
+          return { head: t('Landed on a roof'), sub: sub(t('It settled on top of a building.')), good: f.dist > 40 };
         case 'water':
-          return { head: 'Splash! Into the canal', sub: `It glided all the way to the water${hit}.`, good: true };
+          return { head: t('Splash! Into the canal'), sub: sub(t('It glided all the way to the water.')), good: true };
         case 'timeout':
-          return { head: 'Still flying', sub: 'It was still in the air after two and a half minutes. Gone with the wind!', good: true };
+          return { head: t('Still flying'), sub: t('It was still in the air after two and a half minutes. Gone with the wind!'), good: true };
         default:
-          return { head: f.dist > 60 ? 'What a flight!' : f.dist > 25 ? 'Touched down on the avenue' : 'Down it went', sub: `It landed on the street${hit}.`, good: f.dist > 40 };
+          return { head: f.dist > 60 ? t('What a flight!') : f.dist > 25 ? t('Touched down on the avenue') : t('Down it went'), sub: sub(t('It landed on the street.')), good: f.dist > 40 };
       }
     }
     const v = this.voyage!;
+    const bumps = !v.bumps ? '' : v.bumps === 1 ? t('It bumped the wall once.') : t('It bumped the wall {n} times.', { n: v.bumps });
+    const sub = (s: string) => (bumps ? `${s} ${bumps}` : s);
     switch (v.outcome) {
       case 'harbour':
-        return { head: 'Made it to the harbour!', sub: 'It floated the whole length of the canal.', good: true };
+        return { head: t('Made it to the harbour!'), sub: t('It floated the whole length of the canal.'), good: true };
       case 'timeout':
-        return { head: 'Still afloat', sub: 'Over six minutes on the water and still going.', good: true };
+        return { head: t('Still afloat'), sub: t('Over six minutes on the water and still going.'), good: true };
       case 'capsized':
-        return { head: 'Tipped over', sub: `A wave or a gust rolled it over and it filled up${v.bumps ? `, after ${v.bumps} bump${v.bumps > 1 ? 's' : ''} on the wall` : ''}.`, good: v.t > 90 };
+        return { head: t('Tipped over'), sub: sub(t('A wave or a gust rolled it over and it filled up.')), good: v.t > 90 };
       default:
-        return { head: 'Sank', sub: `The paper soaked through and it slowly went under${v.bumps ? `, after ${v.bumps} bump${v.bumps > 1 ? 's' : ''} on the wall` : ''}.`, good: v.t > 90 };
+        return { head: t('Sank'), sub: sub(t('The paper soaked through and it slowly went under.')), good: v.t > 90 };
     }
   }
 
@@ -1142,22 +1475,26 @@ export class Game {
     const key = `${this.shapeId}:${this.env.id}`;
     const prev = bests[key]?.score;
     const isBest = recordBest(key, score, dist, time);
+    this.lastResult = { score, env: this.env.id };
+    const design = this.currentDesign;
+    if (design && !this.changedFrom(design)) this.garage.recordResult(design.id, score, this.env.id);
     this.sfx.chime(o.good || isBest);
     const notes = plane && this.model ? planeNotes(this.model).filter((n) => n.tone !== 'good') : [];
     this.render(
       `<div class="result panel">
-        <div class="res-kicker">${esc(this.shapeName)} · ${esc(this.env.name)}</div>
+        <div class="res-kicker">${esc(this.shapeName)} · ${esc(t(this.env.name))}</div>
         <div class="res-big">${plane ? fmtDist(dist) : fmtTime(time)}</div>
-        <div class="res-sub">${plane ? `in the air for ${fmtTime(time)}` : `afloat, drifted ${fmtDist(dist)}`}</div>
+        <div class="res-sub">${plane ? t('in the air for {v}', { v: fmtTime(time) }) : t('afloat, drifted {v}', { v: fmtDist(dist) })}</div>
         <h2>${esc(o.head)}</h2>
         <p>${esc(o.sub)}</p>
-        ${isBest ? `<div class="newbest">New best${prev !== undefined ? ` (was ${plane ? fmtDist(prev) : fmtTime(prev)})` : ''}!</div>` : prev !== undefined ? `<div class="oldbest">Best here: ${plane ? fmtDist(prev) : fmtTime(prev)}</div>` : ''}
-        ${notes.length ? `<ul class="notes">${notes.map((n) => `<li class="${n.tone}">${esc(n.text)}</li>`).join('')}</ul>` : ''}
+        ${isBest ? `<div class="newbest">${prev !== undefined ? t('New best (was {v})!', { v: plane ? fmtDist(prev) : fmtTime(prev) }) : t('New best!')}</div>` : prev !== undefined ? `<div class="oldbest">${t('Best here: {v}', { v: plane ? fmtDist(prev) : fmtTime(prev) })}</div>` : ''}
+        ${notes.length ? `<ul class="notes">${notes.map((n) => `<li class="${n.tone}">${esc(t(n.text))}</li>`).join('')}</ul>` : ''}
+        <div class="save-box" id="savebox">${this.saveBoxHtml()}</div>
         <div class="btn-col">
-          <button class="btn primary" data-act="again">${plane ? 'Throw it again' : 'Launch it again'}</button>
-          <button class="btn" data-act="adjust">${plane ? 'Adjust and change weather' : 'Change the weather'}</button>
-          <button class="btn" data-act="refold">Fold again</button>
-          <button class="btn ghost" data-act="home">Home</button>
+          <button class="btn primary" data-act="again">${plane ? t('Throw it again') : t('Launch it again')}</button>
+          <button class="btn" data-act="adjust">${plane ? t('Adjust and change weather') : t('Change the weather')}</button>
+          <button class="btn" data-act="refold">${t('Fold again')}</button>
+          <button class="btn ghost" data-act="home">${t('Home')}</button>
         </div>
       </div>`,
       'result-screen',
@@ -1174,7 +1511,7 @@ export class Game {
       return;
     }
     const cam = this.cam;
-    if (this.screen === 'home') {
+    if (this.screen === 'home' || this.screen === 'garage') {
       this.orbit += dt * 0.05;
       const r = 70;
       cam.position.set(Math.sin(this.orbit) * r, TOWER.h + 25, -20 + Math.cos(this.orbit) * r);
@@ -1285,7 +1622,7 @@ export class Game {
     const d = this.$('#w-d'),
       s = this.$('#w-s');
     if (d) d.textContent = fmtDist(f.dist);
-    if (s) s.textContent = `${fmtTime(f.t)} · ${Math.max(0, hgt).toFixed(1)} m up · ${(sp * 3.6).toFixed(0)} km/h`;
+    if (s) s.textContent = `${fmtTime(f.t)} · ${t('{n} m up', { n: Math.max(0, hgt).toFixed(1) })} · ${t('{n} km/h', { n: (sp * 3.6).toFixed(0) })}`;
     this.windHud(f.windAt([0, 0, 0]), ux, uz);
     // finished?
     if (f.outcome !== 'flying') {
@@ -1354,10 +1691,10 @@ export class Game {
     const lbl = this.$('#w-l1'),
       d = this.$('#w-d'),
       s = this.$('#w-s');
-    if (lbl) lbl.textContent = 'AFLOAT';
+    if (lbl) lbl.textContent = t('AFLOAT');
     if (d) d.textContent = fmtTime(v.t);
     const full = Math.min(100, Math.round((v.water / Math.max(1e-6, v.capacity + v.water)) * 100));
-    if (s) s.textContent = `drifted ${fmtDist(v.dist)} · ${full}% full · paper ${Math.round(v.soak * 100)}% soaked`;
+    if (s) s.textContent = t('drifted {d} · {full}% full · paper {soak}% soaked', { d: fmtDist(v.dist), full, soak: Math.round(v.soak * 100) });
     const wv: [number, number, number] = [0, 0, 0];
     this.windHud(this.windFor(wv), 0, 1);
     if (v.outcome !== 'floating') {
@@ -1387,7 +1724,7 @@ export class Game {
     const ar = this.$('#w-arrow'),
       ws = this.$('#w-ws');
     const sp = Math.hypot(w[0], w[2]);
-    if (ws) ws.textContent = `wind ${sp.toFixed(1)} m/s`;
+    if (ws) ws.textContent = t('wind {n} m/s', { n: sp.toFixed(1) });
     if (!ar) return;
     // angle of the wind relative to travel; 0 = blowing the same way (arrow up)
     const fwd = w[0] * ux + w[2] * uz;

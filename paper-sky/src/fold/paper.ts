@@ -113,6 +113,8 @@ export class Sheet {
   readonly w: number;
   readonly h: number;
   private history: Facet[][] = [];
+  /** the moves that made this sheet, in order (one per history entry) */
+  private log: FoldOp[] = [];
 
   constructor(w = 1, h = Math.SQRT2) {
     this.w = w;
@@ -142,12 +144,28 @@ export class Sheet {
     return s;
   }
 
+  /** a fresh sheet folded by these moves (moves that do nothing are skipped) */
+  static fromOps(ops: readonly FoldOp[], w = 1, h = Math.SQRT2): Sheet {
+    const s = new Sheet(w, h);
+    for (const o of ops) {
+      if (o.t === 'flip') s.flip();
+      else s.fold([o.a[0], o.a[1]], [o.b[0], o.b[1]], o.mode);
+    }
+    return s;
+  }
+
+  /** the moves so far, copied, to save or replay */
+  get ops(): FoldOp[] {
+    return this.log.map((o) => (o.t === 'flip' ? { t: 'flip' } : { t: 'fold', a: [o.a[0], o.a[1]], b: [o.b[0], o.b[1]], mode: o.mode }));
+  }
+
   get steps(): number {
     return this.history.length;
   }
 
   reset(): void {
     this.history = [];
+    this.log = [];
     this.facets = [this.blank()];
   }
 
@@ -155,6 +173,7 @@ export class Sheet {
     const prev = this.history.pop();
     if (!prev) return false;
     this.facets = prev;
+    this.log.pop();
     return true;
   }
 
@@ -174,6 +193,7 @@ export class Sheet {
     const r = foldFacets(this.facets, a, b, mode);
     if (!r || r.result.moved === 0) return null;
     this.history.push(this.facets);
+    this.log.push({ t: 'fold', a: [a[0], a[1]], b: [b[0], b[1]], mode });
     this.facets = r.facets;
     return r.result;
   }
@@ -181,6 +201,7 @@ export class Sheet {
   /** turn the whole sheet over (left ↔ right) */
   flip(): void {
     this.history.push(this.facets);
+    this.log.push({ t: 'flip' });
     const top = this.top;
     const R = reflection([0, 0], [1, 0]);
     this.facets = this.facets.map((f) => ({ orig: f.orig, m: compose(R, f.m), layer: top - f.layer, flipped: !f.flipped }));
@@ -225,6 +246,9 @@ export function cloneFacet(f: Facet): Facet {
 
 /** fold every layer on A's side ('all'), or only the flap grabbed at A ('flap') */
 export type FoldMode = 'all' | 'flap';
+
+/** one move on the sheet, as saved in the garage */
+export type FoldOp = { t: 'fold'; a: V2; b: V2; mode: FoldMode } | { t: 'flip' };
 
 export function foldFacets(facets: Facet[], a: V2, b: V2, mode: FoldMode = 'all'): { facets: Facet[]; result: FoldResult } | null {
   const dx = b[0] - a[0],

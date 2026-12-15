@@ -126,8 +126,11 @@ describe('folding in half and making the wings', () => {
     expect(clampKeel(0)).toBe(KEEL_MIN);
     expect(clampKeel(1)).toBe(KEEL_MAX);
     expect(snapKeel(0.135, 0.13)).toBe(0.13);
-    expect(snapKeel(0.18, 0.13)).toBe(0.18);
-    expect(snapKeel(0.5, null)).toBe(KEEL_MAX);
+    expect(snapKeel(0.18, 0.13)).toBe(0.2);
+    expect(snapKeel(0.11, null)).toBe(0.1);
+    expect(snapKeel(0.5, null)).toBe(0.2);
+    expect(snapKeel(0.5, null)).toBeLessThanOrEqual(KEEL_MAX);
+    expect(snapKeel(0.01, null)).toBe(0.05);
   });
 
   test('gestures: across the middle folds in half, outwards folds the wings', () => {

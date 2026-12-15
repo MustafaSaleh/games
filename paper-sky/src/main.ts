@@ -1,5 +1,8 @@
 import './ui/styles.css';
 import { Game } from './game';
+import { applyLang, t } from './core/i18n';
+
+applyLang();
 
 // iPhone / iPad ignore user-scalable=no: block pinch-zoom and double-tap-zoom ourselves,
 // otherwise a quick double tap zooms the page and there is no easy way back.
@@ -34,7 +37,7 @@ try {
 } catch (e) {
   console.error(e);
   const boot = document.getElementById('boot');
-  if (boot) boot.textContent = 'Could not start WebGL: ' + (e as Error).message;
+  if (boot) boot.textContent = t('Could not start WebGL: {error}', { error: (e as Error).message });
 }
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {

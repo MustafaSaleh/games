@@ -19,10 +19,12 @@ export function clampKeel(k: number): number {
   return Math.max(KEEL_MIN, Math.min(KEEL_MAX, k));
 }
 
-/** snap a dragged crease to the recommended one when close */
+/** snap a dragged crease to the recommended one when close, otherwise to every 5% of the sheet's width */
 export function snapKeel(k: number, recommended: number | null, within = 0.015): number {
   const c = clampKeel(k);
-  return recommended !== null && Math.abs(c - recommended) < within ? recommended : Math.round(c * 200) / 200;
+  if (recommended !== null && Math.abs(c - recommended) < within) return recommended;
+  const g = Math.round(c / 0.05) * 0.05;
+  return Math.round((g < KEEL_MIN ? g + 0.05 : g > KEEL_MAX ? g - 0.05 : g) * 1000) / 1000;
 }
 
 export interface WingPose {

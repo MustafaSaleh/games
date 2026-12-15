@@ -34,6 +34,25 @@ function woodTexture(): THREE.Texture {
   return t;
 }
 
+/** short pencil ticks just outside the sheet's outline at every 5% (longer at 25/50/75%) */
+function pencilTicks(w = 1, h = Math.SQRT2): THREE.LineSegments {
+  const pts: number[] = [];
+  const gap = 0.035,
+    z = 0.002;
+  for (let i = 0; i <= 20; i++) {
+    const len = i % 10 === 0 ? 0.06 : i % 5 === 0 ? 0.04 : 0.022;
+    const x = -w / 2 + (w * i) / 20,
+      y = -h / 2 + (h * i) / 20;
+    // below and above the sheet (marks along the width)
+    pts.push(x, -h / 2 - gap, z, x, -h / 2 - gap - len, z, x, h / 2 + gap, z, x, h / 2 + gap + len, z);
+    // left and right of the sheet (marks along the height)
+    pts.push(-w / 2 - gap, y, z, -w / 2 - gap - len, y, z, w / 2 + gap, y, z, w / 2 + gap + len, y, z);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  return new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xf2e6cf, transparent: true, opacity: 0.38, depthWrite: false }));
+}
+
 export class Desk {
   readonly scene = new THREE.Scene();
   readonly camera = new THREE.PerspectiveCamera(32, 1, 0.05, 50);
@@ -42,6 +61,8 @@ export class Desk {
   private hintGroup = new THREE.Group();
   private creaseGroup = new THREE.Group();
   private wingGroup = new THREE.Group();
+  /** faint pencil ticks on the desk around the sheet, every 5%: shown while you drag */
+  private gridTicks: THREE.LineSegments;
   private wing: { geo: THREE.BufferGeometry; lineGeo: THREE.BufferGeometry; flat: number[]; lineFlat: number[]; pose: WingPose } | null = null;
   private wingAnim: { from: WingPose; to: WingPose; t: number; dur: number; done: () => void } | null = null;
   private anim: { pivot: THREE.Group; axis: THREE.Vector3; t: number; done: () => void } | null = null;
@@ -76,6 +97,9 @@ export class Desk {
     const key = new THREE.DirectionalLight(0xffffff, 1.8);
     key.position.set(-1.5, 2, 3);
     s.add(hemi, key, this.sheetGroup, this.ghostGroup, this.hintGroup, this.creaseGroup, this.wingGroup);
+    this.gridTicks = pencilTicks();
+    this.gridTicks.visible = false;
+    s.add(this.gridTicks);
     this.hintDot = new THREE.Mesh(new THREE.RingGeometry(0.025, 0.04, 24), new THREE.MeshBasicMaterial({ color: 0xff6a3d, transparent: true, depthTest: false }));
     this.hintDot.renderOrder = 10;
   }
@@ -173,6 +197,11 @@ export class Desk {
     this.hintGroup.add(cone);
     this.hintDot.position.set(a[0], a[1], 0.05);
     this.hintGroup.add(this.hintDot);
+  }
+
+  /** show the 5% pencil marks around the sheet (while a fold is being dragged) */
+  showGrid(on: boolean): void {
+    this.gridTicks.visible = on;
   }
 
   get animating(): boolean {
