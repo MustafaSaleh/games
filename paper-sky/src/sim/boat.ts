@@ -95,6 +95,8 @@ export class Voyage {
   t = 0;
   dist = 0;
   outcome: BoatOutcome = 'floating';
+  /** how long before it counts as still afloat (s) */
+  maxT = 400;
   bumps = 0;
   lastBump = -1;
   splashT = -1;
@@ -240,7 +242,7 @@ export class Voyage {
     this.dist = this.z - this.startZ;
     if (this.freeboard <= 0) this.outcome = this.flood > 0 ? 'capsized' : 'sunk';
     else if (this.z >= c.z1) this.outcome = 'harbour';
-    else if (this.t > 400) this.outcome = 'timeout';
+    else if (this.t > this.maxT) this.outcome = 'timeout';
   }
 
   private gust(): number {

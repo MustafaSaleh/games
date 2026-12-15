@@ -15,12 +15,14 @@ export const LANGS: { id: Lang; name: string }[] = [
 
 const TABLES: Record<Lang, Record<string, string> | null> = { en: null, ar: AR };
 
-function deviceLang(): Lang {
-  const l = typeof navigator !== 'undefined' ? (navigator.language || '').toLowerCase() : '';
-  return l.startsWith('ar') ? 'ar' : 'en';
+/** new players start in Arabic; a language they picked before is kept */
+export const DEFAULT_LANG: Lang = 'ar';
+
+export function startLang(saved: string): Lang {
+  return saved === 'ar' || saved === 'en' ? saved : DEFAULT_LANG;
 }
 
-let current: Lang = settings.lang === 'ar' || settings.lang === 'en' ? settings.lang : deviceLang();
+let current: Lang = startLang(settings.lang);
 
 export function lang(): Lang {
   return current;

@@ -244,6 +244,8 @@ export class Flight {
   w: [number, number, number] = [0, 0, 0];
   t = 0;
   outcome: Outcome = 'flying';
+  /** how long before it counts as still flying (s) */
+  maxT = 150;
   hits = 0;
   maxDist = 0;
   /** horizontal distance from the throw point */
@@ -419,7 +421,7 @@ export class Flight {
     const sp = Math.hypot(this.vel[0], this.vel[1], this.vel[2]);
     this.still = sp < 0.05 ? this.still + h : 0;
     if (this.still > 2) this.outcome = 'roof';
-    if (this.t > 150) this.outcome = 'timeout';
+    if (this.t > this.maxT) this.outcome = 'timeout';
   }
 
   /** world-space orientation as [w, x, y, z] */

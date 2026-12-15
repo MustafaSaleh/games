@@ -517,6 +517,14 @@ input[type='range'] {
 .envc.on {
   border-color: var(--accent);
 }
+.envc i {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--accent);
+}
+.envc.place {
+  background: linear-gradient(135deg, rgba(255, 214, 150, 0.16), rgba(255, 255, 255, 0.05));
+}
 .lab {
   margin-top: 10px;
   border-radius: 12px;

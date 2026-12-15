@@ -2,11 +2,12 @@
 
 Fold one sheet of paper, then let go and watch.
 
-- **Fly it:** fold a Paper Dart, a Long Glider or anything you like, then fold it in half and fold the wings down right on the desk (where you put the wing crease is the keel), set the finishing touches (keel, wing angle, tail bend), pick the weather and throw it off a 52 m tower down a city avenue. Third-person chase, side and tower cameras.
-- **Float it:** fold a Paper Boat (or anything else) and set it on the canal. Paper soaks, water seeps in, waves and gusts rock it, and sooner or later it sinks.
+- **Fly it:** fold a Paper Dart, a Long Glider or anything you like, then fold it in half and fold the wings down right on the desk (where you put the wing crease is the keel), set the finishing touches (keel, wing angle, tail bend), pick the weather and throw it from a 52 m city tower, the Eiffel Tower (115 m deck), the Empire State Building (320 m) or the Burj Khalifa (452 m). Third-person chase, side and tower cameras.
+- **Float it:** fold a Paper Boat (or anything else) and set it down on the city canal, Amsterdam's canals, Milan's Navigli or a park pond. Paper soaks, water seeps in, waves and gusts rock it, and sooner or later it sinks.
 - **Your garage:** after a test, save the design by name. The garage lists every saved design with a little top view and its best result: fly or float it again, copy it to change it and save it under a new name, rename or delete it. Designs are kept on the device (localStorage) as the list of folds, so loading one folds a fresh sheet the same way.
-- **English and Arabic:** a language switch on the home screen and in Settings; Arabic turns the whole interface right to left.
-- **Straight folds by hand:** while you drag, the point you drop the paper on settles on the nearest 5% of the sheet's width and height (50% is the centre), and the wing crease on every 5% of the width. Faint pencil marks around the sheet show the steps while you drag.
+- **Launch spots:** each spot is its own stylized low-poly scene with its own height, wind (higher decks are windier and the air thinner), current and water, and keeps its own best results.
+- **Arabic first, English too:** new players start in Arabic; a language switch on the home screen and in Settings, and a saved choice wins. Arabic turns the whole interface right to left.
+- **Straight folds by hand:** while you drag, the point you drop the paper on settles on the nearest 5% of the sheet's width and height (50% is the centre). Near the paper's edges, corners and earlier creases those win over the 5% steps, so a corner lays exactly along an edge. The wing crease on every 5% of the width. Faint pencil marks around the sheet show the steps while you drag.
 - **No control after the throw.** How it flies or floats comes only from your folds and the environment: wind speed and direction, gusts, gravity (Earth, Mars, Moon), air, canal current and rain.
 
 Built the same way as Dust Rally: Vite + TypeScript + three.js, everything procedural (no models or textures to download), music and sounds made live with Web Audio, installable as a PWA.

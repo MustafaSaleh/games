@@ -7,6 +7,7 @@ import { RECIPES } from '../src/fold/recipes';
 import { ENVS, GRAVITY_PRESETS } from '../src/sim/env';
 import { PAPERS } from '../src/render/paperMesh';
 import { TRACKS } from '../src/core/music';
+import { PLACES } from '../src/world/places';
 import gameSrc from '../src/game.ts?raw';
 import mainSrc from '../src/main.ts?raw';
 import i18nSrc from '../src/core/i18n.ts?raw';
@@ -60,6 +61,7 @@ describe('Arabic', () => {
     ...TRACKS.map((tr) => tr.name),
     ...camera,
     ...planeNotes,
+    ...PLACES.flatMap((p) => [p.name, p.where, p.desc, p.waterName, ...(p.arrive ? [p.arrive.head, p.arrive.sub] : [])]),
   ];
 
   test('the game asks for a good number of texts', () => {

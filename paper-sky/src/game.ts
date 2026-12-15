@@ -9,12 +9,13 @@
 import * as THREE from 'three';
 import { current, Sheet, type FoldMode, type V2 } from './fold/paper';
 import { clampKeel, isHalfDrag, isWingDrag, snapKeel, type WingPose } from './fold/wings';
-import { gridSnap } from './fold/snap';
+import { cornerPoints, dropSnap, gridSnap } from './fold/snap';
 import { getRecipe, matchesStep, RECIPES, type PlaneFinish, type Recipe, type ShapeKind } from './fold/recipes';
 import { ENVS, GRAVITY_PRESETS, type Env } from './sim/env';
 import { buildPlane, Flight, planeNotes, SHEET_W, type PlaneModel } from './sim/plane';
 import { buildBoat, Voyage, type BoatModel } from './sim/boat';
-import { BOAT_START, CANAL, City, THROW_POINT, TOWER } from './world/layout';
+import { City } from './world/layout';
+import { DEFAULT_PLACE, getPlace, placeEnv, placesFor, type Place } from './world/places';
 import { CityView } from './render/cityView';
 import { boatMesh, paperMaterial, PAPERS, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
 import { Desk } from './render/desk';
@@ -319,6 +320,8 @@ export class Game {
         return this.backToFold();
       case 'env':
         return this.setEnv(arg);
+      case 'place':
+        return this.setPlace(arg);
       case 'gravity': {
         const g = GRAVITY_PRESETS.find((p) => p.id === arg);
         if (g) this.labChange({ gravity: g.g });
@@ -338,7 +341,7 @@ export class Game {
         this.updateWatchButtons();
         return;
       case 'speed': {
-        const opts = this.kind === 'plane' ? [1, 2, 0.5] : [1, 4, 16];
+        const opts = this.kind === 'plane' ? [1, 2, 4, 8, 0.5] : [1, 4, 16];
         this.simSpeed = opts[(opts.indexOf(this.simSpeed) + 1) % opts.length];
         this.updateWatchButtons();
         return;
@@ -439,11 +442,11 @@ export class Game {
           ${this.langSwitch()}
         </div>
         <div class="cols">
-          <section><h2>${t('Fly it')}</h2><p class="sub">${t('Thrown from the top of a {h} m tower, down the avenue.', { h: TOWER.h })}</p>
+          <section><h2>${t('Fly it')}</h2><p class="sub">${t('Thrown from a city tower, the Eiffel Tower, the Empire State Building or the Burj Khalifa.')}</p>
             <div class="shapes">${planes.map(card).join('')}
               <button class="shape free" data-act="start" data-kind="plane" data-arg=""><b>${t('Freestyle plane')}</b><small>${t("Fold it any way you like. Nose-heavy? Lopsided? You'll see.")}</small>${best('free-plane')}<i>${t('your folds')}</i></button>
             </div></section>
-          <section><h2>${t('Float it')}</h2><p class="sub">${t('Set down on the canal. How long before it sinks?')}</p>
+          <section><h2>${t('Float it')}</h2><p class="sub">${t('Set down on a city canal, in Amsterdam, on Milan\'s Navigli or on a park pond. How long before it sinks?')}</p>
             <div class="shapes">${boats.map(card).join('')}
               <button class="shape free" data-act="start" data-kind="boat" data-arg=""><b>${t('Freestyle boat')}</b><small>${t('Anything floats for a while. Proper hulls last longer.')}</small>${best('free-boat')}<i>${t('your folds')}</i></button>
             </div></section>
@@ -623,7 +626,10 @@ export class Game {
     const folds = d.ops.filter((o) => o.t === 'fold').length;
     const kind = d.kind === 'plane' ? t('Plane') : t('Boat');
     const from = recipe && d.offGuideAt < 0 ? t(recipe.name) : t('freestyle');
-    const best = d.best ? t('Best {v}', { v: d.kind === 'plane' ? fmtDist(d.best.score) : fmtTime(d.best.score) }) : t('Not tested yet');
+    const at = d.best?.env.split('@')[1];
+    const best = d.best
+      ? t('Best {v}', { v: d.kind === 'plane' ? fmtDist(d.best.score) : fmtTime(d.best.score) }) + (at ? ` · ${esc(t(getPlace(at, d.kind).name))}` : '')
+      : t('Not tested yet');
     const armed = this.armedDelete === d.id;
     return `<div class="gcard" data-id="${d.id}">
       ${this.thumb(d)}
@@ -1005,16 +1011,12 @@ export class Game {
     return this.flap && !onGuide ? 'flap' : 'all';
   }
 
+  private outlines(): V2[][] {
+    return this.sheet.facets.map((f) => current(f));
+  }
+
   private snapPoints(): V2[] {
-    const pts: V2[] = [];
-    for (const f of this.sheet.facets) {
-      const c = current(f);
-      for (let i = 0; i < c.length; i++) {
-        const n = c[(i + 1) % c.length];
-        pts.push(c[i], [(c[i][0] + n[0]) / 2, (c[i][1] + n[1]) / 2]);
-      }
-    }
-    return pts;
+    return cornerPoints(this.outlines());
   }
 
   private snap(p: V2, r: number, extra: V2[] = []): V2 {
@@ -1080,9 +1082,9 @@ export class Game {
     const p = this.desk.pick(...this.ndc(e));
     if (!p) return;
     const step = this.guideStep;
-    // the guide's target first, then corners and edge middles of the paper, then the 5% grid
-    let b = this.snap(p, 0.035, step && matchesStep(step, this.drag.a, p) ? [step.b] : []);
-    if (b === p) b = gridSnap(p);
+    // the guide's target first, then edge-to-edge folds, corners, edges and creases, then the 5% grid
+    const target = step && matchesStep(step, this.drag.a, p) && Math.hypot(step.b[0] - p[0], step.b[1] - p[1]) < 0.07 ? step.b : null;
+    const b = target ?? dropSnap(p, this.drag.a, this.outlines());
     const a = this.drag.a;
     if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.03) {
       this.drag.b = null;
@@ -1170,15 +1172,59 @@ export class Game {
 
   private placeOnRoof(): void {
     if (!this.craft) return;
-    this.craft.position.set(THROW_POINT[0], THROW_POINT[1], THROW_POINT[2]);
+    this.craft.position.set(...this.city.throwPoint);
     this.craft.rotation.set(0, 0, 0);
   }
 
   private placeOnCanal(): void {
     if (!this.craft || !this.boat) return;
     const draft = this.boat.mass / (1000 * 0.7 * this.boat.L * this.boat.B);
-    this.craft.position.set(BOAT_START.x, CANAL.level - draft + (this.boat.isBoat ? 0 : this.boat.D), BOAT_START.z);
+    const c = this.city.canal!,
+      st = this.city.boatStart!;
+    this.craft.position.set(st.x, c.level - draft + (this.boat.isBoat ? 0 : this.boat.D), st.z);
     this.craft.rotation.set(0, 0, 0);
+  }
+
+  // ------------------------------------------------------------ launch spots
+
+  private get place(): Place {
+    return this.city.place;
+  }
+
+  /** the weather as it is at the launch spot (more wind high up, thinner air) */
+  private get spotEnv(): Env {
+    return placeEnv(this.env, this.place);
+  }
+
+  /** results are kept per shape, weather and spot; the city keeps the old keys */
+  private get envKey(): string {
+    return this.place.id === DEFAULT_PLACE[this.kind] ? this.env.id : `${this.env.id}@${this.place.id}`;
+  }
+
+  private get bestKey(): string {
+    return `${this.shapeId}:${this.envKey}`;
+  }
+
+  private chosenPlace(): Place {
+    return getPlace(this.kind === 'plane' ? settings.planePlace : settings.boatPlace, this.kind);
+  }
+
+  /** build the world for a spot (only when it changes) */
+  private usePlace(p: Place): void {
+    if (this.city.place.id === p.id) return;
+    this.view.dispose();
+    this.city = new City(p);
+    this.view = new CityView(this.city, this.scene);
+    this.view.setLook(this.env.tod, this.env.rain);
+  }
+
+  private setPlace(id: string): void {
+    const p = getPlace(id, this.kind);
+    updateSettings(this.kind === 'plane' ? { planePlace: p.id } : { boatPlace: p.id });
+    this.usePlace(p);
+    if (this.kind === 'plane') this.placeOnRoof();
+    else this.placeOnCanal();
+    this.renderPrep();
   }
 
   // ------------------------------------------------------------ prep
@@ -1189,6 +1235,7 @@ export class Game {
     this.flight = this.voyage = null;
     this.camMode = 0;
     this.simSpeed = 1;
+    this.usePlace(this.chosenPlace());
     this.view.setLook(this.env.tod, this.env.rain);
     if (this.kind === 'plane') {
       if (rebuild || !this.model) this.rebuildPlane();
@@ -1219,6 +1266,12 @@ export class Game {
     const envCards = ENVS.map(
       (e) => `<button class="envc ${e.id === this.env.id ? 'on' : ''} tod-${e.tod}" data-act="env" data-arg="${e.id}"><b>${esc(t(e.name))}</b><small>${esc(t(e.desc))}</small></button>`,
     ).join('');
+    const placeCards = placesFor(this.kind)
+      .map(
+        (p) =>
+          `<button class="envc place ${p.id === this.place.id ? 'on' : ''}" data-act="place" data-arg="${p.id}"><b>${esc(t(p.name))}</b><i>${esc(t(p.where))}${plane ? ` · ${t('{n} m up', { n: p.deck })}` : ''}</i><small>${esc(t(p.desc))}</small></button>`,
+      )
+      .join('');
     const sl = (k: string, label: string, min: number, max: number, step: number, v: number, shown: string) =>
       `<label class="sl"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-in="${k}"><output>${shown}</output></label>`;
     const tune = plane
@@ -1244,6 +1297,8 @@ export class Game {
         <h2>${esc(this.shapeName)}</h2>
         <ul class="notes" id="notes"></ul>
         ${tune}
+        <h3>${plane ? t('Throw from') : t('Set it down on')}</h3>
+        <div class="envs places">${placeCards}</div>
         <h3>${t('Weather')}</h3>
         <div class="envs">${envCards}</div>
         ${lab}
@@ -1315,9 +1370,10 @@ export class Game {
     this.trail.geometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
     this.shadow.visible = false;
     const plane = this.kind === 'plane';
-    const best = bests[`${this.shapeId}:${this.env.id}`];
+    const best = bests[this.bestKey];
+    const se = this.spotEnv;
     this.render(
-      `<div class="prep-top"><button class="btn ghost small" data-act="adjust">${t('‹ Back')}</button><div class="envtag">${esc(t(this.env.name))} · ${t('wind {n} m/s', { n: this.env.wind.toFixed(1) })} ${this.dirWord(this.env.windDir)}${best ? ` · ${t('best {v}', { v: plane ? fmtDist(best.score) : fmtTime(best.score) })}` : ''}</div></div>
+      `<div class="prep-top"><button class="btn ghost small" data-act="adjust">${t('‹ Back')}</button><div class="envtag">${esc(t(this.place.name))} · ${esc(t(this.env.name))} · ${t('wind {n} m/s', { n: se.wind.toFixed(1) })} ${this.dirWord(se.windDir)}${best ? ` · ${t('best {v}', { v: plane ? fmtDist(best.score) : fmtTime(best.score) })}` : ''}</div></div>
       <div class="aim">
         <label class="sl angle"><span>${plane ? t('Throw angle') : t('Push angle')}</span><input type="range" min="${plane ? -20 : -30}" max="${plane ? 30 : 30}" step="1" value="${plane ? this.aimAngle : 0}" data-in="angle"><output>${plane ? (this.aimAngle > 0 ? '+' : '') + this.aimAngle : 0}°</output></label>
         <div class="power"><div class="power-fill" id="pfill"></div></div>
@@ -1389,15 +1445,18 @@ export class Game {
     this.lastWater = 0;
     this.trailPts = [];
     if (this.kind === 'plane') {
-      this.flight = new Flight(this.model!, this.env, this.city, {
-        pos: [...THROW_POINT],
+      this.flight = new Flight(this.model!, this.spotEnv, this.city, {
+        pos: [...this.city.throwPoint],
         dir: [0, 1],
         speed: 4 + power * 10,
         angle: this.aimAngle,
       });
+      this.flight.maxT = this.place.maxT;
       this.sfx.throw(power);
     } else {
-      this.voyage = new Voyage(this.boat!, this.env, CANAL, { x: BOAT_START.x, z: BOAT_START.z, speed: 0.15 + power * 1.5, angle: this.aimAngle });
+      const st = this.city.boatStart!;
+      this.voyage = new Voyage(this.boat!, this.spotEnv, this.city.canal!, { x: st.x, z: st.z, speed: 0.15 + power * 1.5, angle: this.aimAngle });
+      this.voyage.maxT = this.place.maxT;
       this.sfx.splash(false);
     }
     this.render(
@@ -1426,9 +1485,9 @@ export class Game {
 
   private skip(): void {
     if (this.flight) {
-      for (let i = 0; i < 400 && this.flight.outcome === 'flying'; i++) this.flight.advance(0.5);
+      for (let i = 0; i < this.flight.maxT * 2 + 20 && this.flight.outcome === 'flying'; i++) this.flight.advance(0.5);
     } else if (this.voyage) {
-      for (let i = 0; i < 1000 && this.voyage.outcome === 'floating'; i++) this.voyage.advance(0.5);
+      for (let i = 0; i < this.voyage.maxT * 2 + 20 && this.voyage.outcome === 'floating'; i++) this.voyage.advance(0.5);
     }
     this.endT = 99;
   }
@@ -1439,22 +1498,32 @@ export class Game {
       const hit = !f.hits ? '' : f.hits === 1 ? t('It bumped into a building on the way.') : t('It bumped into buildings {n} times on the way.', { n: f.hits });
       const sub = (s: string) => (hit ? `${s} ${hit}` : s);
       switch (f.outcome) {
-        case 'roof':
+        case 'roof': {
+          const box = this.city.boxUnder(f.pos[0], f.pos[1], f.pos[2]);
+          if (box && (box.kind === 'tower' || box.kind === 'landmark') && this.place.landmark !== 'block')
+            return { head: t('Landed on {name}', { name: t(this.place.name) }), sub: sub(t('It came down on a ledge of the tower itself.')), good: false };
           return { head: t('Landed on a roof'), sub: sub(t('It settled on top of a building.')), good: f.dist > 40 };
+        }
         case 'water':
-          return { head: t('Splash! Into the canal'), sub: sub(t('It glided all the way to the water.')), good: true };
+          return { head: t('Splash! Into {water}', { water: t(this.place.waterName) }), sub: sub(t('It glided all the way to the water.')), good: true };
         case 'timeout':
-          return { head: t('Still flying'), sub: t('It was still in the air after two and a half minutes. Gone with the wind!'), good: true };
-        default:
-          return { head: f.dist > 60 ? t('What a flight!') : f.dist > 25 ? t('Touched down on the avenue') : t('Down it went'), sub: sub(t('It landed on the street.')), good: f.dist > 40 };
+          return { head: t('Still flying'), sub: t('It was still in the air after {v}. Gone with the wind!', { v: fmtTime(f.maxT) }), good: true };
+        default: {
+          const g = this.city.ground(f.pos[0], f.pos[2]);
+          const street = this.place.avenueFrom < 1500 && Math.abs(f.pos[0]) < 20 && f.pos[2] > this.place.avenueFrom;
+          const head = f.dist > 60 ? t('What a flight!') : f.dist > 25 ? (street ? t('Touched down on the avenue') : t('Touched down')) : t('Down it went');
+          return { head, sub: sub(g.lawn ? t('It landed on the grass.') : t('It landed on the street.')), good: f.dist > 40 };
+        }
       }
     }
     const v = this.voyage!;
     const bumps = !v.bumps ? '' : v.bumps === 1 ? t('It bumped the wall once.') : t('It bumped the wall {n} times.', { n: v.bumps });
     const sub = (s: string) => (bumps ? `${s} ${bumps}` : s);
     switch (v.outcome) {
-      case 'harbour':
-        return { head: t('Made it to the harbour!'), sub: t('It floated the whole length of the canal.'), good: true };
+      case 'harbour': {
+        const a = this.place.arrive ?? { head: 'Made it to the harbour!', sub: 'It floated the whole length of the canal.' };
+        return { head: t(a.head), sub: t(a.sub), good: true };
+      }
       case 'timeout':
         return { head: t('Still afloat'), sub: t('Over six minutes on the water and still going.'), good: true };
       case 'capsized':
@@ -1472,17 +1541,17 @@ export class Game {
     const dist = plane ? this.flight!.dist : this.voyage!.dist;
     const time = plane ? this.flight!.t : this.voyage!.t;
     const score = plane ? dist : time;
-    const key = `${this.shapeId}:${this.env.id}`;
+    const key = this.bestKey;
     const prev = bests[key]?.score;
     const isBest = recordBest(key, score, dist, time);
-    this.lastResult = { score, env: this.env.id };
+    this.lastResult = { score, env: this.envKey };
     const design = this.currentDesign;
-    if (design && !this.changedFrom(design)) this.garage.recordResult(design.id, score, this.env.id);
+    if (design && !this.changedFrom(design)) this.garage.recordResult(design.id, score, this.envKey);
     this.sfx.chime(o.good || isBest);
     const notes = plane && this.model ? planeNotes(this.model).filter((n) => n.tone !== 'good') : [];
     this.render(
       `<div class="result panel">
-        <div class="res-kicker">${esc(this.shapeName)} · ${esc(t(this.env.name))}</div>
+        <div class="res-kicker">${esc(this.shapeName)} · ${esc(t(this.place.name))} · ${esc(t(this.env.name))}</div>
         <div class="res-big">${plane ? fmtDist(dist) : fmtTime(time)}</div>
         <div class="res-sub">${plane ? t('in the air for {v}', { v: fmtTime(time) }) : t('afloat, drifted {v}', { v: fmtDist(dist) })}</div>
         <h2>${esc(o.head)}</h2>
@@ -1513,9 +1582,9 @@ export class Game {
     const cam = this.cam;
     if (this.screen === 'home' || this.screen === 'garage') {
       this.orbit += dt * 0.05;
-      const r = 70;
-      cam.position.set(Math.sin(this.orbit) * r, TOWER.h + 25, -20 + Math.cos(this.orbit) * r);
-      cam.lookAt(0, TOWER.h * 0.6, 60);
+      const f = this.city.focus;
+      cam.position.set(f.x + Math.sin(this.orbit) * f.r, f.y, f.z + Math.cos(this.orbit) * f.r);
+      cam.lookAt(f.x, f.look, f.z + 80);
     } else if (this.screen === 'prep') {
       this.orbit += dt * 0.35;
       if (this.kind === 'plane') {
@@ -1536,8 +1605,8 @@ export class Game {
       if (this.charging !== null && Math.random() < 0.3) this.sfx.charge(pw);
       if (this.kind === 'plane') {
         this.craft!.rotation.set((-this.aimAngle * Math.PI) / 180, 0, 0);
-        this.craft!.position.z = THROW_POINT[2] - pw * 0.25; // drawn back as you wind up
-        cam.position.set(c.x + 0.18, c.y + 0.22, THROW_POINT[2] - 0.95);
+        this.craft!.position.z = this.city.throwPoint[2] - pw * 0.25; // drawn back as you wind up
+        cam.position.set(c.x + 0.18, c.y + 0.22, this.city.throwPoint[2] - 0.95);
         const ta = Math.tan((this.aimAngle * Math.PI) / 180);
         // portrait: look nearer, so the plane stays in view above the throw button
         if (cam.aspect < 1) cam.lookAt(c.x, c.y + ta * 0.8 - 0.05, c.z + 1.6);
@@ -1611,7 +1680,10 @@ export class Game {
     const want = new THREE.Vector3();
     if (this.camMode === 0) want.set(x - ux * 1.3, y + 0.42, z - uz * 1.3);
     else if (this.camMode === 1) want.set(x + uz * 2.6, y + 0.5, z - ux * 2.6);
-    else want.set(THROW_POINT[0] + 1.5, THROW_POINT[1] + 1.8, THROW_POINT[2] - 2.5);
+    else {
+      const tp = this.city.throwPoint;
+      want.set(tp[0] + 1.5, tp[1] + 1.8, tp[2] - 2.5);
+    }
     want.y = Math.max(want.y, gy + 0.25);
     if (this.camMode === 2) cam.position.copy(want);
     else cam.position.lerp(want, 1 - Math.exp(-dt * 5));
@@ -1652,7 +1724,7 @@ export class Game {
     let sink = 0;
     if (v.outcome !== 'floating') sink = Math.min(0.08, this.endT * 0.03);
     const draft = Math.min(b.D, v.draft);
-    const y = CANAL.level - draft - sink + (b.isBoat ? 0 : b.D);
+    const y = this.city.canal!.level - draft - sink + (b.isBoat ? 0 : b.D);
     const c = this.craft!;
     c.position.set(v.x, y, v.z);
     c.rotation.order = 'YXZ';
@@ -1664,7 +1736,7 @@ export class Game {
       bilge.visible = h > 0.0005;
       bilge.position.y = 0.002 + h;
     }
-    this.addTrail(v.x, CANAL.level + 0.01, v.z);
+    this.addTrail(v.x, this.city.canal!.level + 0.01, v.z);
     // sounds
     if (v.bumps > this.lastBumps) {
       this.lastBumps = v.bumps;
@@ -1674,19 +1746,19 @@ export class Game {
       this.lastWater = v.water;
       this.sfx.drip();
     }
-    this.sfx.wind(Math.min(0.4, this.env.wind / 12));
+    this.sfx.wind(Math.min(0.4, this.spotEnv.wind / 12));
     // camera
     const want = new THREE.Vector3();
-    if (this.camMode === 0) want.set(v.x + 0.5, CANAL.level + 0.55, v.z - 1.3);
-    else if (this.camMode === 1) want.set(v.x + 1.4, CANAL.level + 0.35, v.z + 0.2);
+    if (this.camMode === 0) want.set(v.x + 0.5, this.city.canal!.level + 0.55, v.z - 1.3);
+    else if (this.camMode === 1) want.set(v.x + 1.4, this.city.canal!.level + 0.35, v.z + 0.2);
     else {
       // the nearest bridge ahead, looking down
       const bz = Math.ceil((v.z + 4) / 90) * 90;
-      want.set(CANAL.cx, CANAL.level + 6.5, bz);
+      want.set(this.city.canal!.cx, this.city.canal!.level + 6.5, bz);
     }
     if (this.camMode === 2) cam.position.copy(want);
     else cam.position.lerp(want, 1 - Math.exp(-dt * 3));
-    cam.lookAt(v.x, CANAL.level + 0.03, v.z + (this.camMode === 0 ? 0.3 : 0));
+    cam.lookAt(v.x, this.city.canal!.level + 0.03, v.z + (this.camMode === 0 ? 0.3 : 0));
     // HUD
     const lbl = this.$('#w-l1'),
       d = this.$('#w-d'),
@@ -1714,8 +1786,8 @@ export class Game {
   private windFor(out: [number, number, number]): [number, number, number] {
     // steady wind direction for the HUD (boats: the canal runs +z)
     const a = (this.env.windDir * Math.PI) / 180;
-    out[0] = -Math.sin(a) * this.env.wind;
-    out[2] = Math.cos(a) * this.env.wind;
+    out[0] = -Math.sin(a) * this.spotEnv.wind;
+    out[2] = Math.cos(a) * this.spotEnv.wind;
     return out;
   }
 
