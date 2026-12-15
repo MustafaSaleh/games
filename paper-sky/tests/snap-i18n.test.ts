@@ -49,7 +49,7 @@ describe('folds settle on every 5% of the sheet', () => {
 describe('Arabic', () => {
   const src = [gameSrc, mainSrc, i18nSrc].join('\n');
   const literals = [...src.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*?)\1/g)].map((m) => m[2].replace(/\\'/g, "'"));
-  const camera = ['Chase camera', 'Side camera', 'Tower camera', 'Follow camera', 'Bridge camera'];
+  const camera = ['Chase camera', 'Side camera', 'Tower camera', 'Follow camera', 'Bridge camera', 'Wide camera behind'];
   const planeNotes = [...planeSrc.matchAll(/text: '([^']+)'/g)].map((m) => m[1]);
   const data = [
     ...RECIPES.flatMap((r) => [r.name, r.blurb, ...r.steps.map((s) => s.text)]),

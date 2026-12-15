@@ -362,4 +362,5 @@ export const AR: Record<string, string> = {
   "motor got wet": "المحرك تبلل",
   "battery flat": "البطارية فارغة",
   "motor off": "المحرك متوقف",
+  'Wide camera behind': 'كاميرا واسعة من الخلف',
 };

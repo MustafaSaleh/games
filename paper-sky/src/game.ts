@@ -347,7 +347,7 @@ export class Game {
       case 'go-aim':
         return this.goAim();
       case 'cam':
-        this.camMode = (this.camMode + 1) % 3;
+        this.camMode = (this.camMode + 1) % 4;
         this.updateWatchButtons();
         return;
       case 'speed': {
@@ -1286,6 +1286,8 @@ export class Game {
     this.screen = 'prep';
     this.flight = this.voyage = null;
     this.camMode = 0;
+    this.cam.fov = 55;
+    this.cam.updateProjectionMatrix();
     this.simSpeed = 1;
     this.usePlace(this.chosenPlace());
     this.view.setLook(this.env.tod, this.env.rain);
@@ -1313,6 +1315,21 @@ export class Game {
   }
 
   private renderPrep(): void {
+    // a tap on an option redraws the panel: keep it scrolled where it was, and the lab open if it was
+    const oldPanel = this.$('.prep-screen .prep');
+    const keepScroll = oldPanel ? oldPanel.scrollTop : 0;
+    const labOpen = !!this.$('.prep-screen .lab.open');
+    this.drawPrep();
+    const panel = this.$('.prep');
+    if (labOpen) this.$('.lab')?.classList.add('open');
+    if (panel && keepScroll) {
+      panel.scrollTop = keepScroll;
+      // once more after layout settles (fonts, the 3D view resizing)
+      requestAnimationFrame(() => (panel.scrollTop = keepScroll));
+    }
+  }
+
+  private drawPrep(): void {
     const plane = this.kind === 'plane';
     const f = this.finish;
     const envCards = ENVS.map(
@@ -1602,7 +1619,7 @@ export class Game {
   }
 
   private updateWatchButtons(): void {
-    const names = (this.kind === 'plane' ? ['Chase camera', 'Side camera', 'Tower camera'] : ['Follow camera', 'Side camera', 'Bridge camera']).map((n) => t(n));
+    const names = (this.kind === 'plane' ? ['Chase camera', 'Side camera', 'Tower camera', 'Wide camera behind'] : ['Follow camera', 'Side camera', 'Bridge camera', 'Wide camera behind']).map((n) => t(n));
     const c = this.$('#w-cam'),
       s = this.$('#w-speed');
     if (c) c.textContent = names[this.camMode];
@@ -1679,6 +1696,8 @@ export class Game {
     this.screen = 'result';
     this.sfx.wind(0);
     this.sfx.motor(0);
+    this.cam.fov = 55;
+    this.cam.updateProjectionMatrix();
     const plane = this.kind === 'plane';
     const o = this.outcomeText();
     const dist = plane ? this.flight!.dist : this.voyage!.dist;
@@ -1834,6 +1853,7 @@ export class Game {
     const want = new THREE.Vector3();
     if (this.camMode === 0) want.set(x - ux * 1.3, y + 0.42, z - uz * 1.3);
     else if (this.camMode === 1) want.set(x + uz * 2.6, y + 0.5, z - ux * 2.6);
+    else if (this.camMode === 3) this.behind(want, 0.34, 0.11);
     else {
       const tp = this.city.throwPoint;
       want.set(tp[0] + 1.5, tp[1] + 1.8, tp[2] - 2.5);
@@ -1841,8 +1861,9 @@ export class Game {
     want.y = Math.max(want.y, gy + 0.25);
     if (this.camMode === 2) cam.position.copy(want);
     else cam.position.lerp(want, 1 - Math.exp(-dt * 5));
-    cam.lookAt(x, y, z);
-    cam.fov = this.camMode === 2 ? Math.max(8, Math.min(55, 400 / Math.max(1, Math.hypot(x - want.x, y - want.y, z - want.z)))) : 55;
+    if (this.camMode === 3) cam.position.copy(want);
+    cam.lookAt(x, y + (this.camMode === 3 ? 0.02 : 0), z);
+    cam.fov = this.camMode === 2 ? Math.max(8, Math.min(55, 400 / Math.max(1, Math.hypot(x - want.x, y - want.y, z - want.z)))) : this.camMode === 3 ? 88 : 55;
     cam.updateProjectionMatrix();
     // HUD
     const d = this.$('#w-d'),
@@ -1906,6 +1927,11 @@ export class Game {
     const want = new THREE.Vector3();
     if (this.camMode === 0) want.set(v.x + 0.5, this.city.canal!.level + 0.55, v.z - 1.3);
     else if (this.camMode === 1) want.set(v.x + 1.4, this.city.canal!.level + 0.35, v.z + 0.2);
+    else if (this.camMode === 3) {
+      // behind the stern along the heading, level with the water (not rolling with the hull)
+      const hb = v.heading;
+      want.set(v.x - Math.sin(hb) * 0.36, this.city.canal!.level + 0.16, v.z - Math.cos(hb) * 0.36);
+    }
     else {
       // the nearest bridge ahead, looking down
       const bz = Math.ceil((v.z + 4) / 90) * 90;
@@ -1913,7 +1939,13 @@ export class Game {
     }
     if (this.camMode === 2) cam.position.copy(want);
     else cam.position.lerp(want, 1 - Math.exp(-dt * 3));
+    if (this.camMode === 3) cam.position.lerp(want, 1 - Math.exp(-dt * 12));
     cam.lookAt(v.x, this.city.canal!.level + 0.03, v.z + (this.camMode === 0 ? 0.3 : 0));
+    const fov = this.camMode === 3 ? 88 : 55;
+    if (cam.fov !== fov) {
+      cam.fov = fov;
+      cam.updateProjectionMatrix();
+    }
     // HUD
     const lbl = this.$('#w-l1'),
       d = this.$('#w-d'),
@@ -1936,6 +1968,17 @@ export class Game {
       this.endT += dt;
       if (this.endT > 2.6 && this.screen === 'watch') this.goResult();
     }
+  }
+
+  /** a wide camera fixed behind and a little above the plane's tail, turning with it but kept upright */
+  private behind(out: THREE.Vector3, back: number, up: number): void {
+    const c = this.craft!;
+    const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(c.quaternion);
+    fwd.y *= 0.5;
+    if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, 1);
+    fwd.normalize();
+    out.copy(c.position).addScaledVector(fwd, -back);
+    out.y += up;
   }
 
   /** spin the propellers, drop parts that came loose, and play what happened */
