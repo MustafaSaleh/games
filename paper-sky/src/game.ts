@@ -1020,7 +1020,8 @@ export class Game {
 
   /** the guide's folds always take every layer, like the recipe */
   private foldMode(onGuide: boolean): FoldMode {
-    return this.flap && !onGuide ? 'flap' : 'all';
+    if (onGuide) return this.guideStep?.mode ?? 'all';
+    return this.flap ? 'flap' : 'all';
   }
 
   private outlines(): V2[][] {
