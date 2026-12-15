@@ -8,6 +8,7 @@ A collection of browser games, hosted on GitHub Pages.
 |---|---|---|
 | Dust Rally — top-down rally: stages, endless procedural roads, daily challenge, split-screen and online multiplayer | [Play](https://mustafasaleh.github.io/games/dust-rally/) | [`dust-rally/`](dust-rally/) |
 | Dust Titans — tank and robot-suit battles: enemy waves and a Giant Robot boss, Cairo / Riyadh / Dubai maps, online co-op, arena and alliance battles | [Play](https://mustafasaleh.github.io/games/dust-titans/) | [`dust-titans/`](dust-titans/) |
+| Paper Sky — fold one sheet into a plane or a boat, throw it off a city tower or set it on the canal, then just watch: paper physics, wind, gravity and rain decide | [Play](https://mustafasaleh.github.io/games/paper-sky/) | [`paper-sky/`](paper-sky/) |
 
 ## How it works
 

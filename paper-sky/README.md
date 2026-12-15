@@ -1,0 +1,30 @@
+# Paper Sky
+
+Fold one sheet of paper, then let go and watch.
+
+- **Fly it:** fold a Paper Dart, a Long Glider or anything you like, set the finishing touches (keel, wing angle, tail bend), pick the weather and throw it off a 52 m tower down a city avenue. Third-person chase, side and tower cameras.
+- **Float it:** fold a Paper Boat (or anything else) and set it on the canal. Paper soaks, water seeps in, waves and gusts rock it, and sooner or later it sinks.
+- **No control after the throw.** How it flies or floats comes only from your folds and the environment: wind speed and direction, gusts, gravity (Earth, Mars, Moon), air, canal current and rain.
+
+Built the same way as Dust Rally: Vite + TypeScript + three.js, everything procedural (no models or textures to download), music and sounds made live with Web Audio, installable as a PWA.
+
+## How it works
+
+| Folder | What |
+|---|---|
+| `src/fold/` | Flat-fold paper engine: each piece keeps its original polygon and a 2D transform; a fold brings point A onto point B and flips every layer on A's side over the crease, on top. Recipes are lists of A→B folds; a drag near the guided fold snaps to it. |
+| `src/sim/plane.ts` | The folded sheet becomes a plane (centre fold, wing folds at the keel, dihedral, tail bend). Each patch of paper is a flat plate with lift and drag; a 6-DOF rigid body is stepped every millisecond. Nose-heavy, tail-heavy or lopsided folds fly the way they are folded. |
+| `src/sim/boat.ts` | How close the fold is to a paper boat sets the hull and how fast it leaks; the paper soaks over time, rolls on waves, drifts with wind and current and bumps the canal walls. |
+| `src/sim/env.ts` | Weather presets and the lab: wind, direction, gusts (seeded, so the same throw gives the same flight), gravity, air density, current, rain. |
+| `src/world/`, `src/render/` | The city (towers, avenue, side streets, canal with bridges), day / dusk / night looks, the folding desk and paper meshes. |
+| `src/core/` | Music (4 generated tunes), sound effects, settings and best results (localStorage). |
+
+## Develop
+
+```bash
+npm install          # once, at the repository root
+cd paper-sky
+npm run dev          # http://localhost:5173
+npm test             # fold engine and physics tests
+npm run build        # type-check + production build into dist/
+```
