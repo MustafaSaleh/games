@@ -52,13 +52,37 @@ export class CityView {
       depthWrite: false,
       fog: false,
       uniforms: { top: { value: new THREE.Color() }, mid: { value: new THREE.Color() }, bottom: { value: new THREE.Color() } },
-      vertexShader: 'varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-      fragmentShader:
-        'uniform vec3 top; uniform vec3 mid; uniform vec3 bottom; varying vec3 vP; void main(){ float h = vP.y; vec3 c = h > 0.0 ? mix(mid, top, pow(h, 0.6)) : mix(mid, bottom, min(1.0, -h * 6.0)); gl_FragColor = vec4(c, 1.0); #include <colorspace_fragment> }',
+      vertexShader: /* glsl */ `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
+        varying vec3 vP;
+        void main() {
+          vP = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          #include <logdepthbuf_vertex>
+        }`,
+      fragmentShader: /* glsl */ `
+        #include <logdepthbuf_pars_fragment>
+        uniform vec3 top;
+        uniform vec3 mid;
+        uniform vec3 bottom;
+        varying vec3 vP;
+        void main() {
+          #include <logdepthbuf_fragment>
+          float h = vP.y;
+          vec3 c = h > 0.0 ? mix(mid, top, pow(h, 0.6)) : mix(mid, bottom, min(1.0, -h * 6.0));
+          gl_FragColor = vec4(c, 1.0);
+          #include <colorspace_fragment>
+        }`,
     });
-    const sky = new THREE.Mesh(new THREE.SphereGeometry(2500, 32, 16), this.skyMat);
+    const sky = new THREE.Mesh(new THREE.SphereGeometry(2400, 32, 16), this.skyMat);
     sky.frustumCulled = false;
     sky.renderOrder = -1;
+    // keep the dome centred on the camera, so it never slides past the far plane
+    sky.onBeforeRender = (_r, _s, cam) => {
+      sky.position.copy(cam.position);
+      sky.updateMatrixWorld();
+    };
     this.group.add(sky);
 
     // stars
@@ -123,11 +147,11 @@ export class CityView {
     // avenue median (grass) and lane marks
     const grass = new THREE.Mesh(new THREE.BoxGeometry(AVENUE.median * 2, 0.25, AVENUE.zEnd).translate(0, 0.125, AVENUE.zEnd / 2 + 20), new THREE.MeshStandardMaterial({ color: 0x6f9a4f, roughness: 1 }));
     this.group.add(grass);
-    const marks = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.25, 4).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe8e4d8 }), 1200);
+    const marks = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.25, 4).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe8e4d8, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }), 1200);
     let k = 0;
     for (let z = 22; z < AVENUE.zEnd && k < 1200; z += 10)
       for (const x of [-8, 8]) {
-        m.makeTranslation(x, 0.02, z);
+        m.makeTranslation(x, 0.04, z);
         marks.setMatrixAt(k++, m);
       }
     marks.count = k;

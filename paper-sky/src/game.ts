@@ -32,7 +32,7 @@ export class Game {
   private renderer: THREE.WebGLRenderer;
   private desk: Desk;
   private scene = new THREE.Scene();
-  private cam = new THREE.PerspectiveCamera(55, 1, 0.02, 4000);
+  private cam = new THREE.PerspectiveCamera(55, 1, 0.05, 3000);
   private city = new City();
   private view: CityView;
   private sfx = new Sfx();
@@ -75,7 +75,14 @@ export class Game {
     private canvas: HTMLCanvasElement,
     private ui: HTMLElement,
   ) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+      // the city spans centimetres (a paper plane) to kilometres (the sky): a log depth
+      // buffer keeps the street, lane marks and shadows from flickering in the distance
+      logarithmicDepthBuffer: true,
+    });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
@@ -95,7 +102,7 @@ export class Game {
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     g.fillStyle = grad;
     g.fillRect(0, 0, 64, 64);
-    this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.3), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false }));
+    this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.3), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
     this.shadow.rotation.x = -Math.PI / 2;
     this.shadow.visible = false;
     this.scene.add(this.shadow);
@@ -1045,7 +1052,7 @@ export class Game {
     // shadow on the street, roof or water
     const g = this.city.ground(x, z);
     const roof = this.city.roofAt(x, z);
-    const gy = Math.max(g.h, roof) + 0.02;
+    const gy = Math.max(g.h, roof) + 0.05;
     const hgt = y - gy;
     this.shadow.visible = hgt < 30;
     this.shadow.position.set(x, gy, z);
