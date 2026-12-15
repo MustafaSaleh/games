@@ -10,6 +10,9 @@ export class Sfx {
   private windGain!: GainNode;
   private windFilter!: BiquadFilterNode;
   private rainGain!: GainNode;
+  private motorOsc: OscillatorNode | null = null;
+  private motorGain!: GainNode;
+  private motorFilter!: BiquadFilterNode;
   private vol = 0.8;
   private on = true;
 
@@ -65,6 +68,70 @@ export class Sfx {
     this.rainGain.gain.value = 0;
     rs.connect(rf).connect(this.rainGain).connect(this.master);
     rs.start(0, 0.7);
+    // the micro motor's whine: a buzzy saw through a band filter, silent until a motor runs
+    this.motorGain = ctx.createGain();
+    this.motorGain.gain.value = 0;
+    this.motorFilter = ctx.createBiquadFilter();
+    this.motorFilter.type = 'bandpass';
+    this.motorFilter.Q.value = 2;
+    this.motorFilter.frequency.value = 1800;
+    this.motorFilter.connect(this.motorGain).connect(this.master);
+  }
+
+  /** motor whine: level 0..1 (0 = off), rpm 0..1 sets the pitch */
+  motor(level: number, rpm = 1): void {
+    if (!this.ctx) return;
+    const ctx = this.ctx,
+      t = ctx.currentTime;
+    if (level > 0 && !this.motorOsc) {
+      const o = ctx.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.value = 300;
+      o.connect(this.motorFilter);
+      o.start();
+      this.motorOsc = o;
+    }
+    if (!this.motorOsc) return;
+    this.motorOsc.frequency.setTargetAtTime(180 + 420 * rpm, t, 0.08);
+    this.motorFilter.frequency.setTargetAtTime(900 + 1800 * rpm, t, 0.1);
+    this.motorGain.gain.setTargetAtTime(Math.min(0.12, level * 0.12), t, level > 0 ? 0.05 : 0.25);
+    if (level <= 0) {
+      const o = this.motorOsc;
+      this.motorOsc = null;
+      o.stop(t + 1.2);
+    }
+  }
+
+  /** tape tearing off the paper, then the part tumbling away */
+  tapeTear(): void {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    for (let i = 0; i < 7; i++) this.burst(t + i * 0.02 + Math.random() * 0.01, 0.04, 0.14, 'bandpass', 2000 + Math.random() * 4000, 3);
+    this.tone(420, t + 0.12, 0.25, 0.08, 'triangle', 0.4);
+  }
+
+  /** water in the motor: a crackle and the whine dying */
+  fizz(): void {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    for (let i = 0; i < 10; i++) this.burst(t + Math.random() * 0.4, 0.03, 0.1, 'highpass', 4500 + Math.random() * 3000, 1);
+    this.tone(520, t, 0.6, 0.07, 'sawtooth', 0.25);
+    this.burst(t + 0.05, 0.5, 0.06, 'bandpass', 1200, 0.6);
+  }
+
+  /** a propeller snapping on a wall */
+  snap(): void {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.tone(2600, t, 0.03, 0.12, 'square');
+    this.burst(t, 0.06, 0.2, 'highpass', 3000, 1);
+    this.tone(300, t + 0.02, 0.2, 0.06, 'sawtooth', 0.5);
+  }
+
+  /** battery flat: the whine winds down */
+  windDown(): void {
+    if (!this.ctx) return;
+    this.tone(480, this.ctx.currentTime, 1.1, 0.06, 'sawtooth', 0.2);
   }
 
   /** wind rush: 0..1 (follows airspeed) */

@@ -13,10 +13,11 @@
  *
  * Body axes: +Z = nose, +Y = up, +X = left wing (the sheet's left half). 1 sheet width = 0.21 m (A4), 5 g of paper.
  */
-import type { Sheet } from '../fold/paper';
+import type { Raster, Sheet } from '../fold/paper';
 import type { PlaneFinish } from '../fold/recipes';
 import type { Env } from './env';
 import { Wind } from './env';
+import { batteryMass, motorMass, NO_POWER, PART, paperMass, PowerRun, thrust, type Part, type PowerSetup } from './motor';
 
 export const SHEET_W = 0.21; // m
 export const SHEET_MASS = 0.005; // kg (A4, 80 g/m²)
@@ -46,6 +47,13 @@ export interface PlaneModel {
   finish: PlaneFinish;
   com: [number, number, number];
   length: number;
+  /** paper only (kg) */
+  paperMass: number;
+  /** the motor setup and its parts (positions in the folded plane's frame, like com) */
+  power: PowerSetup;
+  parts: Part[];
+  /** which parts are still on (a part that came loose adds no mass) */
+  kept: boolean[];
 }
 
 const D2R = Math.PI / 180;
@@ -62,42 +70,132 @@ export function mapFlat(x: number, y: number, f: PlaneFinish, layer = 0): [numbe
   return [sg * ((ax - f.keel) * Math.cos(D) * s + t), (ax - f.keel) * Math.sin(D) * s, y * s];
 }
 
-export function buildPlane(sheet: Sheet, finish: PlaneFinish): PlaneModel {
+/** where the motor(s) and the battery get taped on, and how many layers of paper are under the tape */
+export function planeParts(ras: Raster, f: PlaneFinish, p: PowerSetup, paperCom: [number, number, number]): Part[] {
+  if (!p.motors) return [];
+  const s = SHEET_W;
+  const k = f.keel;
+  const keel = ras.cells.filter((c) => Math.abs(c.x) <= k);
+  const wing = ras.cells.filter((c) => Math.abs(c.x) > k);
+  if (!keel.length) return [];
+  let kMax = -Infinity,
+    kMin = Infinity,
+    wMax = 0;
+  for (const c of keel) {
+    kMax = Math.max(kMax, c.y);
+    kMin = Math.min(kMin, c.y);
+  }
+  for (const c of wing) wMax = Math.max(wMax, Math.abs(c.x) - k);
+  // layers under a strip of tape across the folded keel: both halves are pressed together
+  const keelLayers = (y0: number, y1: number): number => {
+    let l = 0,
+      r = 0;
+    for (const c of keel)
+      if (c.y >= y0 && c.y <= y1) {
+        if (c.x < 0) l = Math.max(l, c.n);
+        else r = Math.max(r, c.n);
+      }
+    return Math.max(1, l + r);
+  };
+  const motorM = motorMass(p);
+  const ym = paperCom[2] / s;
+  const out: Part[] = [];
+  if (p.motors === 1) {
+    const y = -0.45 * k * s;
+    if (p.place === 'front') out.push({ kind: 'motor', at: [0, y, kMax * s - 0.004], mass: motorM, layers: keelLayers(kMax - 0.08, kMax), prop: 1, spin: 1 });
+    else if (p.place === 'back') out.push({ kind: 'motor', at: [0, y, kMin * s + 0.004], mass: motorM, layers: keelLayers(kMin, kMin + 0.08), prop: -1, spin: 1 });
+    else {
+      // on top of the centre fold, between the wing roots, propeller clear of the paper
+      let l = 0,
+        r = 0;
+      for (const c of ras.cells)
+        if (Math.abs(Math.abs(c.x) - k) < 0.04 && Math.abs(c.y - ym) < 0.05) {
+          if (c.x < 0) l = Math.max(l, c.n);
+          else r = Math.max(r, c.n);
+        }
+      out.push({ kind: 'motor', at: [0, 0.006, paperCom[2]], mass: motorM, layers: Math.max(1, l + r), prop: 1, spin: 1 });
+    }
+  } else {
+    const ax = k + 0.45 * wMax;
+    for (const side of [1, -1] as const) {
+      const near = wing.filter((c) => Math.sign(c.x) === side && Math.abs(Math.abs(c.x) - ax) < 0.035);
+      if (!near.length) continue;
+      let le = -Infinity,
+        te = Infinity;
+      for (const c of near) {
+        le = Math.max(le, c.y);
+        te = Math.min(te, c.y);
+      }
+      const yy = p.place === 'front' ? le - 0.02 : p.place === 'back' ? te + 0.02 : (le + te) / 2;
+      let layers = 1;
+      for (const c of near) if (Math.abs(c.y - yy) < 0.05) layers = Math.max(layers, c.n);
+      const at = mapFlat(side * ax, yy, f);
+      at[1] += 0.004;
+      at[2] += p.place === 'front' ? -0.004 + 0.02 * s : p.place === 'back' ? 0.004 - 0.02 * s : 0;
+      out.push({ kind: 'motor', at, mass: motorM, layers, prop: p.place === 'back' ? -1 : 1, spin: side });
+    }
+    // a wing too small to carry it: fall back to the centre
+    if (out.length < 2) out.length = 0;
+    if (!out.length) return planeParts(ras, f, { ...p, motors: 1 }, paperCom);
+  }
+  out.push({ kind: 'battery', at: [0, -0.6 * k * s, paperCom[2]], mass: batteryMass(p), layers: keelLayers(ym - 0.05, ym + 0.05), prop: 1, spin: 1 });
+  return out;
+}
+
+export function buildPlane(sheet: Sheet, finish: PlaneFinish, power: PowerSetup = NO_POWER, kept?: boolean[]): PlaneModel {
   const step = 1 / 64;
   const ras = sheet.raster(step);
   const s = SHEET_W;
   const D = finish.dihedral * D2R;
+  const pMass = paperMass(power.paper);
   let total = 0;
   for (const c of ras.cells) total += c.n;
-  const cellMass = SHEET_MASS / Math.max(1, total);
-  // centre of mass
-  let mx = 0,
-    my = 0,
-    mz = 0;
+  const cellMass = pMass / Math.max(1, total);
+  // centre of mass of the paper
+  let px = 0,
+    py = 0,
+    pz = 0;
   for (const c of ras.cells) {
     const p = mapFlat(c.x, c.y, finish);
-    mx += p[0] * c.n;
-    my += p[1] * c.n;
-    mz += p[2] * c.n;
+    px += p[0] * c.n;
+    py += p[1] * c.n;
+    pz += p[2] * c.n;
   }
-  mx /= total;
-  my /= total;
-  mz /= total;
+  px /= total;
+  py /= total;
+  pz /= total;
+  // the motor parts are point masses
+  const parts = planeParts(ras, finish, power, [px, py, pz]);
+  const keep = parts.map((_, i) => kept?.[i] ?? true);
+  let mass = pMass,
+    mx = px * pMass,
+    my = py * pMass,
+    mz = pz * pMass;
+  parts.forEach((p, i) => {
+    if (!keep[i]) return;
+    mass += p.mass;
+    mx += p.at[0] * p.mass;
+    my += p.at[1] * p.mass;
+    mz += p.at[2] * p.mass;
+  });
+  mx /= mass;
+  my /= mass;
+  mz /= mass;
   // inertia (diagonal, about the CoM)
   let ix = 0,
     iy = 0,
     iz = 0;
-  for (const c of ras.cells) {
-    const p = mapFlat(c.x, c.y, finish);
+  const addI = (p: [number, number, number], m: number) => {
     const dx = p[0] - mx,
       dy = p[1] - my,
       dz = p[2] - mz;
-    const m = c.n * cellMass;
     ix += m * (dy * dy + dz * dz);
     iy += m * (dx * dx + dz * dz);
     iz += m * (dx * dx + dy * dy);
-  }
-  const imin = SHEET_MASS * 1e-4;
+  };
+  for (const c of ras.cells) addI(mapFlat(c.x, c.y, finish), c.n * cellMass);
+  parts.forEach((p, i) => keep[i] && addI(p.at, p.mass));
+  const imin = mass * 1e-4;
   // panels: group cells by region, span bin and chord bin
   let wingMinY = Infinity,
     wingMaxY = -Infinity,
@@ -164,7 +262,7 @@ export function buildPlane(sheet: Sheet, finish: PlaneFinish): PlaneModel {
   const lateral = span > 0 ? (copX - mx) / span : 0;
   return {
     panels,
-    mass: SHEET_MASS,
+    mass,
     inertia: [Math.max(imin, ix), Math.max(imin, iy), Math.max(imin, iz)],
     cla,
     span,
@@ -175,6 +273,10 @@ export function buildPlane(sheet: Sheet, finish: PlaneFinish): PlaneModel {
     finish,
     com: [mx, my, mz],
     length: (wingMaxY - wingMinY) * s,
+    paperMass: pMass,
+    power,
+    parts,
+    kept: keep,
   };
 }
 
@@ -258,13 +360,21 @@ export class Flight {
   private still = 0;
   /** time of the last hit (for sounds) */
   lastHit = -1;
+  /** the motor, battery and tape, if fitted */
+  readonly power: PowerRun | null;
+  /** parts that came off: where and how fast they were going (for the pictures) */
+  drops: { i: number; pos: [number, number, number]; vel: [number, number, number]; t: number }[] = [];
+  private shock = 0;
 
   constructor(
-    readonly model: PlaneModel,
+    public model: PlaneModel,
     readonly env: Env,
     readonly world: FlightWorld,
     th: Throw,
+    /** rebuild the plane without the parts that came off */
+    private remodel?: (kept: boolean[]) => PlaneModel,
   ) {
+    this.power = model.power.motors && model.parts.length ? new PowerRun(model.power, model.parts) : null;
     this.pos = [...th.pos];
     this.start = [...th.pos];
     const yaw = Math.atan2(th.dir[0], th.dir[1]); // rotate +Z towards dir
@@ -333,6 +443,32 @@ export class Flight {
       my += rz * px - rx * pz;
       mz += rx * py - ry * px;
     }
+    // the motors push along the nose; the propellers twist the plane the other way
+    const pw = this.power;
+    if (pw) {
+      const left = pw.left;
+      let area = 0;
+      for (let i = 0; i < m.parts.length; i++) {
+        if (!pw.attached(i)) continue;
+        const pt = m.parts[i];
+        area += pt.kind === 'motor' ? PART.motorArea : PART.batteryArea;
+        if (!pw.on(i)) continue;
+        const rx = pt.at[0] - m.com[0],
+          ry = pt.at[1] - m.com[1];
+        const inflow = vbz + (wx * ry - wy * rx);
+        const T = thrust(left, inflow);
+        fz += T;
+        mx += ry * T;
+        my -= rx * T;
+        mz += pt.spin * T * PART.torqueArm;
+      }
+      // the parts are blunt: a little drag of their own
+      const vv = Math.sqrt(vbx * vbx + vby * vby + vbz * vbz);
+      const kd = 0.5 * rho * vv * area;
+      fx -= kd * vbx;
+      fy -= kd * vby;
+      fz -= kd * vbz;
+    }
     // rotational air damping that thin plates get from their own motion (keeps tumbling sane)
     const damp = 0.5 * rho * Math.sqrt(vbx * vbx + vby * vby + vbz * vbz + 1) * 2e-6;
     mx -= wx * damp;
@@ -355,6 +491,8 @@ export class Flight {
     this.tmp2[2] = fz;
     const fw = qrot(this.q, this.tmp2, this.tmp2);
     const g = this.env.gravity;
+    // the steady pull the parts feel (air forces only; gravity pulls the tape and the paper alike)
+    this.shock = Math.hypot(fw[0], fw[1], fw[2]) / m.mass;
     this.vel[0] += (fw[0] / m.mass) * h;
     this.vel[1] += (fw[1] / m.mass - g) * h;
     this.vel[2] += (fw[2] / m.mass) * h;
@@ -400,6 +538,8 @@ export class Flight {
       else if (pz0 < box.min[2]) best = pen[2];
       else if (pz0 > box.max[2]) best = pen[3];
       const ax2 = best[1] as number;
+      const vin = Math.abs(this.vel[ax2]);
+      const v0 = [this.vel[0], this.vel[1], this.vel[2]];
       this.pos[ax2] = best[2] as number;
       this.vel[ax2] *= -0.15;
       const o = ax2 === 0 ? 2 : 0;
@@ -407,9 +547,16 @@ export class Flight {
       this.vel[1] *= 0.5;
       this.w[0] += 9 * Math.sin(this.t * 13.1);
       this.w[2] += 7 * Math.cos(this.t * 7.7);
+      // the knock: the speed lost over about 10 ms of crumpling paper
+      const dv = Math.hypot(this.vel[0] - v0[0], this.vel[1] - v0[1], this.vel[2] - v0[2]);
+      this.shock = Math.max(this.shock, dv / 0.01);
+      // a propeller in front hits the wall first and snaps above about 3 m/s
+      if (this.power && vin > 3) for (let i = 0; i < m.parts.length; i++) if (m.parts[i].kind === 'motor' && m.parts[i].prop === 1) this.power.fail(i, 'broken');
       if (this.t - this.lastHit > 0.3) this.hits++;
       this.lastHit = this.t;
     }
+
+    if (this.power) this.stepPower(h);
 
     const gr = this.world.ground(this.pos[0], this.pos[2]);
     if (this.pos[1] <= gr.h + 0.015) {
@@ -422,6 +569,28 @@ export class Flight {
     this.still = sp < 0.05 ? this.still + h : 0;
     if (this.still > 2) this.outcome = 'roof';
     if (this.t > this.maxT) this.outcome = 'timeout';
+  }
+
+  private stepPower(h: number): void {
+    const pw = this.power!;
+    const before = pw.events.length;
+    pw.step(h, this.shock);
+    for (let e = before; e < pw.events.length; e++) {
+      const ev = pw.events[e];
+      if (ev.what !== 'loose') continue;
+      const m = this.model;
+      const pt = m.parts[ev.i];
+      const r = qrot(this.q, [pt.at[0] - m.com[0], pt.at[1] - m.com[1], pt.at[2] - m.com[2]], [0, 0, 0]);
+      this.drops.push({ i: ev.i, pos: [this.pos[0] + r[0], this.pos[1] + r[1], this.pos[2] + r[2]], vel: [...this.vel], t: this.t });
+      if (!this.remodel) continue;
+      // the plane is lighter now, and its balance point moves
+      const nm = this.remodel(m.parts.map((_, i) => pw.attached(i)));
+      const d = qrot(this.q, [nm.com[0] - m.com[0], nm.com[1] - m.com[1], nm.com[2] - m.com[2]], [0, 0, 0]);
+      this.pos[0] += d[0];
+      this.pos[1] += d[1];
+      this.pos[2] += d[2];
+      this.model = nm;
+    }
   }
 
   /** world-space orientation as [w, x, y, z] */

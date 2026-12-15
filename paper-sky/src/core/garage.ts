@@ -7,6 +7,7 @@
  */
 import { Sheet, type FoldOp } from '../fold/paper';
 import type { PlaneFinish, ShapeKind } from '../fold/recipes';
+import { clean, type PowerSetup } from '../sim/motor';
 import { load, save } from './storage';
 
 export interface DesignBest {
@@ -26,6 +27,8 @@ export interface Design {
   ops: FoldOp[];
   finish: PlaneFinish;
   paper: string;
+  /** motor, battery, tape and paper weight (none on designs saved before motors) */
+  power?: PowerSetup;
   created: number;
   updated: number;
   best: DesignBest | null;
@@ -82,6 +85,7 @@ function parse(raw: unknown): Design[] {
       ops: x.ops as FoldOp[],
       finish: { keel: f.keel, dihedral: f.dihedral, tail: f.tail },
       paper: typeof x.paper === 'string' ? x.paper : 'white',
+      power: x.power && typeof x.power === 'object' ? clean(x.power as Partial<PowerSetup>) : undefined,
       created: typeof x.created === 'number' ? x.created : 0,
       updated: typeof x.updated === 'number' ? x.updated : 0,
       best: x.best && typeof (x.best as DesignBest).score === 'number' ? (x.best as DesignBest) : null,
@@ -145,6 +149,7 @@ export class Garage {
       name: cleanName(input.name),
       ops: copyOps(input.ops),
       finish: { ...input.finish },
+      power: input.power ? clean(input.power) : undefined,
       id: this.newId(),
       created: t,
       updated: t,
@@ -166,6 +171,7 @@ export class Garage {
     if (input.recipeId !== undefined) d.recipeId = input.recipeId;
     if (input.offGuideAt !== undefined) d.offGuideAt = input.offGuideAt;
     if (input.paper) d.paper = input.paper;
+    if (input.power) d.power = clean(input.power);
     // a different shape is a different plane: its old best no longer counts
     if (input.best !== undefined) d.best = input.best;
     else if (foldsChanged) d.best = null;
@@ -186,6 +192,7 @@ export class Garage {
       ops: d.ops,
       finish: d.finish,
       paper: d.paper,
+      power: d.power,
       best: null,
       from: d.id,
     });

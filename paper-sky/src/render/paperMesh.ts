@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { current, type Facet, type V2 } from '../fold/paper';
 import type { PlaneFinish } from '../fold/recipes';
 import { mapFlat, SHEET_W } from '../sim/plane';
+import type { Part } from '../sim/motor';
 
 export interface PaperStyle {
   id: string;
@@ -332,4 +333,83 @@ export function raftMesh(facets: Facet[], mat: THREE.Material): THREE.Group {
   const wrap = new THREE.Group();
   wrap.add(g);
   return wrap;
+}
+
+const motorMat = new THREE.MeshStandardMaterial({ color: 0x8a9099, metalness: 0.8, roughness: 0.35 });
+const capMat = new THREE.MeshStandardMaterial({ color: 0x2a2d33, metalness: 0.3, roughness: 0.6 });
+const propMat = new THREE.MeshStandardMaterial({ color: 0xe8e2d0, roughness: 0.5 });
+const blurMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false });
+const batteryMat = new THREE.MeshStandardMaterial({ color: 0x3a6fd0, metalness: 0.2, roughness: 0.45 });
+const labelMat = new THREE.MeshStandardMaterial({ color: 0xd9dde3, metalness: 0.6, roughness: 0.3 });
+const tapeMat = new THREE.MeshStandardMaterial({ color: 0xf4f1e6, transparent: true, opacity: 0.45, roughness: 0.15 });
+const wireRed = new THREE.LineBasicMaterial({ color: 0xc0392b });
+
+/**
+ * The motor(s) and battery, taped on: a 6×15 mm can with a 31 mm two-blade propeller, a small
+ * LiPo, and a band of clear tape per strip. Positions are the craft's own frame minus `origin`.
+ * Each part is a group named "part-i"; a motor's propeller is "prop" (blades) with "blur" (the
+ * spinning disc).
+ */
+export function partsMesh(parts: Part[], origin: [number, number, number], strips: number): THREE.Group {
+  const g = new THREE.Group();
+  g.name = 'parts';
+  const motors: THREE.Vector3[] = [];
+  let battery: THREE.Vector3 | null = null;
+  parts.forEach((p, i) => {
+    const pg = new THREE.Group();
+    pg.name = `part-${i}`;
+    pg.position.set(p.at[0] - origin[0], p.at[1] - origin[1], p.at[2] - origin[2]);
+    const tapeLen = p.kind === 'motor' ? 0.015 : 0.016;
+    if (p.kind === 'motor') {
+      const can = new THREE.CylinderGeometry(0.003, 0.003, 0.015, 12);
+      can.rotateX(Math.PI / 2);
+      pg.add(new THREE.Mesh(can, motorMat));
+      const cap = new THREE.CylinderGeometry(0.0031, 0.0031, 0.002, 12);
+      cap.rotateX(Math.PI / 2);
+      const cm = new THREE.Mesh(cap, capMat);
+      cm.position.z = -p.prop * 0.0075;
+      pg.add(cm);
+      const prop = new THREE.Group();
+      prop.name = 'prop';
+      prop.position.z = p.prop * 0.0095;
+      const blade = new THREE.BoxGeometry(0.031, 0.0032, 0.0006);
+      const b = new THREE.Mesh(blade, propMat);
+      b.rotation.y = 0.25;
+      prop.add(b);
+      const hub = new THREE.CylinderGeometry(0.0012, 0.0012, 0.003, 8);
+      hub.rotateX(Math.PI / 2);
+      prop.add(new THREE.Mesh(hub, capMat));
+      pg.add(prop);
+      const blur = new THREE.Mesh(new THREE.CircleGeometry(0.0155, 24), blurMat);
+      blur.name = 'blur';
+      blur.position.z = p.prop * 0.0095;
+      blur.visible = false;
+      pg.add(blur);
+      motors.push(pg.position.clone());
+    } else {
+      pg.add(new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.004, 0.016), batteryMat));
+      const lab = new THREE.Mesh(new THREE.BoxGeometry(0.0082, 0.0042, 0.005), labelMat);
+      lab.position.z = 0.004;
+      pg.add(lab);
+      battery = pg.position.clone();
+    }
+    // one band of clear tape per strip
+    for (let k = 0; k < strips; k++) {
+      const band = new THREE.Mesh(new THREE.BoxGeometry(p.kind === 'motor' ? 0.0075 : 0.0095, p.kind === 'motor' ? 0.0075 : 0.0055, 0.004), tapeMat);
+      band.position.z = (k - (strips - 1) / 2) * (tapeLen / Math.max(2, strips + 1)) * 1.6;
+      pg.add(band);
+    }
+    g.add(pg);
+  });
+  // thin wires from the battery to each motor
+  if (battery) {
+    const pts: number[] = [];
+    for (const m of motors) pts.push((battery as THREE.Vector3).x, (battery as THREE.Vector3).y, (battery as THREE.Vector3).z, m.x, m.y, m.z);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const wires = new THREE.LineSegments(geo, wireRed);
+    wires.name = 'wires';
+    g.add(wires);
+  }
+  return g;
 }

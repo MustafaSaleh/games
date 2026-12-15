@@ -17,7 +17,8 @@ import { buildBoat, Voyage, type BoatModel } from './sim/boat';
 import { City } from './world/layout';
 import { DEFAULT_PLACE, getPlace, placeEnv, placesFor, type Place } from './world/places';
 import { CityView } from './render/cityView';
-import { boatMesh, paperMaterial, PAPERS, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
+import { boatMesh, paperMaterial, PAPERS, partsMesh, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
+import { addedMass, BATTERY_SIZES, clean, grip, MOTOR_COUNTS, MOTOR_PLACES, PAPER_GSMS, paperMass, PART, runTime, staticThrust, TAPE_STRIPS, thrust, type PowerRun, type PowerSetup } from './sim/motor';
 import { Desk } from './render/desk';
 import { Sfx } from './core/sfx';
 import { MusicPlayer, TRACKS, type TrackId } from './core/music';
@@ -66,6 +67,11 @@ export class Game {
   private lastHits = 0;
   private lastBumps = 0;
   private lastWater = 0;
+  /** power events already shown, parts already dropped, the plane balance the mesh was drawn for */
+  private lastPowerEv = 0;
+  private droppedParts = new Set<number>();
+  private craftCom: [number, number, number] = [0, 0, 0];
+  private debris: { obj: THREE.Object3D; vel: THREE.Vector3; spin: number; water: boolean; t: number }[] = [];
   private camMode = 0;
   private simSpeed = 1;
   private orbit = 0;
@@ -322,6 +328,10 @@ export class Game {
         return this.setEnv(arg);
       case 'place':
         return this.setPlace(arg);
+      case 'pw': {
+        const [k, v] = arg.split(':');
+        return this.setPower(k, v);
+      }
       case 'gravity': {
         const g = GRAVITY_PRESETS.find((p) => p.id === arg);
         if (g) this.labChange({ gravity: g.g });
@@ -413,6 +423,7 @@ export class Game {
   // ------------------------------------------------------------ home
 
   private goHome(): void {
+    this.sfx.motor(0);
     this.screen = 'home';
     this.clearCraft();
     this.flight = this.voyage = null;
@@ -477,13 +488,13 @@ export class Game {
   // ------------------------------------------------------------ garage
 
   private designInput(name: string) {
-    return { name, kind: this.kind, recipeId: this.recipe?.id ?? null, offGuideAt: this.offGuideAt, ops: this.sheet.ops, finish: { ...this.finish }, paper: this.paper.id };
+    return { name, kind: this.kind, recipeId: this.recipe?.id ?? null, offGuideAt: this.offGuideAt, ops: this.sheet.ops, finish: { ...this.finish }, paper: this.paper.id, power: this.powerSetup };
   }
 
   /** has the design on the desk changed since it was saved? */
   private changedFrom(d: Design): boolean {
     const now = this.designInput(d.name);
-    return d.kind !== now.kind || d.paper !== now.paper || JSON.stringify(d.ops) !== JSON.stringify(now.ops) || JSON.stringify(d.finish) !== JSON.stringify(now.finish);
+    return d.kind !== now.kind || d.paper !== now.paper || JSON.stringify(clean(d.power)) !== JSON.stringify(now.power) || JSON.stringify(d.ops) !== JSON.stringify(now.ops) || JSON.stringify(d.finish) !== JSON.stringify(now.finish);
   }
 
   private get currentDesign(): Design | null {
@@ -667,6 +678,7 @@ export class Game {
     this.model = null;
     this.boat = null;
     this.applyPaper(d.paper);
+    updateSettings(d.kind === 'plane' ? { planePower: clean(d.power) } : { boatPower: clean(d.power) });
     this.designId = d.id;
   }
 
@@ -1146,27 +1158,63 @@ export class Game {
       this.craft.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
       this.craft = null;
     }
+    this.clearDebris();
     this.shadow.visible = false;
     this.trailPts = [];
     this.trail.geometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
   }
 
+  private clearDebris(): void {
+    for (const d of this.debris) this.scene.remove(d.obj);
+    this.debris = [];
+  }
+
+  /** the motor setup for the kind of craft on the desk */
+  private get powerSetup(): PowerSetup {
+    return clean(this.kind === 'plane' ? settings.planePower : settings.boatPower);
+  }
+
+  private setPower(key: string, value: string): void {
+    const cur = this.powerSetup as unknown as Record<string, unknown>;
+    const v = key === 'place' ? value : Number(value);
+    const next = clean({ ...cur, [key]: v } as Partial<PowerSetup>);
+    updateSettings(this.kind === 'plane' ? { planePower: next } : { boatPower: next });
+    if (this.kind === 'plane') {
+      this.rebuildPlane();
+      this.placeOnRoof();
+    } else {
+      this.rebuildBoat();
+      this.placeOnCanal();
+    }
+    this.renderPrep();
+  }
+
+  /** draw the motor parts on the craft */
+  private addParts(parts: PowerRun['parts'], origin: [number, number, number]): void {
+    if (!this.craft || !parts.length) return;
+    this.craft.add(partsMesh(parts, origin, this.powerSetup.tape));
+  }
+
   private rebuildPlane(): void {
-    this.model = buildPlane(this.sheet, this.finish);
+    this.model = buildPlane(this.sheet, this.finish, this.powerSetup);
     const keepPos = this.craft?.position.clone();
     const keepQ = this.craft?.quaternion.clone();
     this.clearCraft();
     this.craft = planeMesh(this.sheet.facets, this.finish, this.model.com, this.mat);
+    this.craftCom = [...this.model.com];
+    this.addParts(this.model.parts, this.model.com);
     if (keepPos) this.craft.position.copy(keepPos);
     if (keepQ) this.craft.quaternion.copy(keepQ);
     this.scene.add(this.craft);
   }
 
   private rebuildBoat(): void {
-    this.boat = buildBoat(this.sheet);
+    this.boat = buildBoat(this.sheet, this.powerSetup);
     this.clearCraft();
     const b = this.boat;
-    this.craft = b.isBoat ? boatMesh(b.L, b.B, b.D, this.mat) : raftMesh(this.sheet.facets, this.mat);
+    this.craft = new THREE.Group();
+    this.craft.add(b.isBoat ? boatMesh(b.L, b.B, b.D, this.mat) : raftMesh(this.sheet.facets, this.mat));
+    this.addParts(b.parts, [0, 0, 0]);
     this.scene.add(this.craft);
   }
 
@@ -1202,7 +1250,10 @@ export class Game {
   }
 
   private get bestKey(): string {
-    return `${this.shapeId}:${this.envKey}`;
+    const p = this.powerSetup;
+    const motor = p.motors ? `+${p.motors}${p.place[0]}${p.battery}t${p.tape}` : '';
+    const paper = p.paper !== 80 ? `~${p.paper}` : '';
+    return `${this.shapeId}:${this.envKey}${motor}${paper}`;
   }
 
   private chosenPlace(): Place {
@@ -1231,6 +1282,7 @@ export class Game {
 
   private goPrep(rebuild = true): void {
     if (this.desk.animating) return;
+    this.sfx.motor(0);
     this.screen = 'prep';
     this.flight = this.voyage = null;
     this.camMode = 0;
@@ -1282,6 +1334,23 @@ export class Game {
           ${this.recipe?.finish && this.guidedDone ? `<button class="btn tiny ghost" data-act="recommend">${t('Use the recommended touches')}</button>` : ''}
         </div>`
       : '';
+    const pw = this.powerSetup;
+    const seg = (key: string, label: string, opts: [string | number, string][], cur: string | number) =>
+      `<div class="sl"><span>${label}</span><div class="seg">${opts.map(([v, txt]) => `<button class="btn tiny ${String(v) === String(cur) ? 'on' : ''}" data-act="pw" data-arg="${key}:${v}">${txt}</button>`).join('')}</div></div>`;
+    const countName = [t('No motor'), t('1 motor'), t('2 motors')];
+    const placeName = plane ? { front: t('Nose'), middle: t('Middle'), back: t('Tail') } : { front: t('Bow'), middle: t('Middle'), back: t('Stern') };
+    const paperName = { 60: t('Light 60 g'), 80: t('Printer 80 g'), 160: t('Card 160 g') };
+    const motorBox = `<div class="tune motor-kit"><h3>${t('Motor (optional)')}</h3>
+        ${seg('motors', t('Motors'), MOTOR_COUNTS.map((n) => [n, countName[n]]), pw.motors)}
+        ${
+          pw.motors
+            ? seg('place', t('Where'), MOTOR_PLACES.map((m) => [m, placeName[m]]), pw.place) +
+              seg('battery', t('Battery'), BATTERY_SIZES.map((b) => [b, t('{n} mAh', { n: b })]), pw.battery) +
+              seg('tape', t('Tape'), TAPE_STRIPS.map((n) => [n, n === 1 ? t('1 strip') : t('{n} strips', { n })]), pw.tape)
+            : ''
+        }
+        ${seg('paper', t('Paper'), PAPER_GSMS.map((g) => [g, paperName[g]]), pw.paper)}
+      </div>`;
     const e = this.env;
     const lab = `<div class="lab"><button class="lab-head" data-act="lab-toggle">${t('Weather lab ▾')}</button><div class="lab-body">
         ${sl('wind', t('Wind'), 0, 9, 0.1, e.wind, t('{n} m/s', { n: e.wind.toFixed(1) }))}
@@ -1297,6 +1366,7 @@ export class Game {
         <h2>${esc(this.shapeName)}</h2>
         <ul class="notes" id="notes"></ul>
         ${tune}
+        ${motorBox}
         <h3>${plane ? t('Throw from') : t('Set it down on')}</h3>
         <div class="envs places">${placeCards}</div>
         <h3>${t('Weather')}</h3>
@@ -1329,7 +1399,53 @@ export class Game {
       }
       if (Math.abs(b.offset) > 0.004) items.push({ tone: 'warn', text: t('Heavier on one side, it will list.') });
     }
+    items.push(...this.powerNotes());
     ul.innerHTML = items.map((i) => `<li class="${i.tone}">${esc(i.text)}</li>`).join('');
+  }
+
+  /** what the motor kit and the paper do to the craft, in plain words */
+  private powerNotes(): { tone: string; text: string }[] {
+    const p = this.powerSetup;
+    const plane = this.kind === 'plane';
+    const mass = plane ? this.model?.mass : this.boat?.mass;
+    const parts = (plane ? this.model?.parts : this.boat?.parts) ?? [];
+    if (!mass) return [];
+    const out: { tone: string; text: string }[] = [];
+    const g = (kg: number) => (kg * 1000).toFixed(1);
+    if (p.paper !== 80) out.push({ tone: 'info', text: p.paper < 80 ? t('Light paper: the sheet weighs {w} g, but it soaks and tears sooner.', { w: g(paperMass(p.paper)) }) : t('Card: the sheet weighs {w} g. Stiff and slow to soak, but heavy.', { w: g(paperMass(p.paper)) }) });
+    if (!p.motors) return out;
+    out.push({ tone: 'info', text: t('The motor kit adds {a} g, so it weighs {w} g in all.', { a: g(addedMass(p)), w: g(mass) }) });
+    const push = staticThrust(p);
+    const ratio = push / (mass * 9.81);
+    out.push({
+      tone: plane ? (ratio > 0.45 ? 'good' : ratio > 0.25 ? 'warn' : 'bad') : 'good',
+      text: plane
+        ? ratio > 0.45
+          ? t('Push {t} g against {w} g of weight: enough to climb.', { t: g(push / 9.81), w: g(mass) })
+          : ratio > 0.25
+            ? t('Push {t} g against {w} g of weight: it can hold its height, not climb.', { t: g(push / 9.81), w: g(mass) })
+            : t('Push {t} g against {w} g of weight: too heavy, it only slows the fall.', { t: g(push / 9.81), w: g(mass) })
+        : t('Push {t} g: it will chug along the canal.', { t: g(push / 9.81) }),
+    });
+    out.push({ tone: 'info', text: t('The battery runs the motors for about {v}.', { v: fmtTime(runTime(p)) }) });
+    // will the tape hold? a typical knock in flight or on the water is about 2 g
+    parts.forEach((pt, i) => {
+      const hold = grip(p.tape, pt.layers, p.paper);
+      const load = PART.shake + (pt.kind === 'motor' ? thrust(1, 0) * 0.6 : 0) + pt.mass * 20;
+      const r = hold / load;
+      const name = this.partName(i, parts);
+      if (r < 1.2) out.push({ tone: 'bad', text: t('The tape on the {part} is too weak. It will shake loose fast.', { part: name }) });
+      else if (r < 2.5) out.push({ tone: 'warn', text: t('The tape on the {part} may work loose on a long run.', { part: name }) });
+      else out.push({ tone: 'good', text: t('The tape holds the {part} firmly.', { part: name }) });
+    });
+    return out;
+  }
+
+  private partName(i: number, parts: PowerRun['parts']): string {
+    const pt = parts[i];
+    if (pt.kind === 'battery') return t('battery');
+    if (parts.filter((q) => q.kind === 'motor').length > 1) return pt.at[0] > 0 ? t('left motor') : t('right motor');
+    return t('motor');
   }
 
   private setEnv(id: string): void {
@@ -1355,6 +1471,7 @@ export class Game {
   // ------------------------------------------------------------ aim
 
   private goAim(): void {
+    this.sfx.motor(0);
     this.screen = 'aim';
     this.flight = this.voyage = null;
     this.charging = null;
@@ -1443,20 +1560,29 @@ export class Game {
     this.endT = 0;
     this.lastHits = this.lastBumps = 0;
     this.lastWater = 0;
+    this.lastPowerEv = 0;
+    this.droppedParts.clear();
     this.trailPts = [];
     if (this.kind === 'plane') {
-      this.flight = new Flight(this.model!, this.spotEnv, this.city, {
-        pos: [...this.city.throwPoint],
-        dir: [0, 1],
-        speed: 4 + power * 10,
-        angle: this.aimAngle,
-      });
-      this.flight.maxT = this.place.maxT;
+      const ps = this.powerSetup;
+      this.flight = new Flight(
+        this.model!,
+        this.spotEnv,
+        this.city,
+        {
+          pos: [...this.city.throwPoint],
+          dir: [0, 1],
+          speed: 4 + power * 10,
+          angle: this.aimAngle,
+        },
+        ps.motors ? (kept) => buildPlane(this.sheet, this.finish, ps, kept) : undefined,
+      );
+      this.flight.maxT = this.place.maxT + (ps.motors ? runTime(ps) : 0);
       this.sfx.throw(power);
     } else {
       const st = this.city.boatStart!;
       this.voyage = new Voyage(this.boat!, this.spotEnv, this.city.canal!, { x: st.x, z: st.z, speed: 0.15 + power * 1.5, angle: this.aimAngle });
-      this.voyage.maxT = this.place.maxT;
+      this.voyage.maxT = this.place.maxT + (this.powerSetup.motors ? runTime(this.powerSetup) : 0);
       this.sfx.splash(false);
     }
     this.render(
@@ -1533,9 +1659,26 @@ export class Game {
     }
   }
 
+  /** one line on the result screen about the motor */
+  private motorLine(): string {
+    const pw = this.flight?.power ?? this.voyage?.power;
+    if (!pw) return '';
+    const ran = fmtTime(Math.min(pw.t, pw.run));
+    const name = (i: number) => this.partName(i, pw.parts);
+    const first = pw.events.find((e) => e.what !== 'cut');
+    let text: string;
+    if (!first) text = t('Motor still running when it ended ({v} on the battery).', { v: ran });
+    else if (first.what === 'loose') text = t('After {v} the tape let go and the {part} fell off.', { v: ran, part: name(first.i) });
+    else if (first.what === 'broken') text = t('After {v} the propeller snapped on a wall.', { v: ran });
+    else if (first.what === 'wet') text = pw.parts[first.i].kind === 'battery' ? t('After {v} water reached the battery and it shorted.', { v: ran }) : t('After {v} water got into the {part} and it stopped.', { v: ran, part: name(first.i) });
+    else text = t('The motor ran for {v} until the battery was flat.', { v: ran });
+    return `<p class="motor-line">${esc(text)}</p>`;
+  }
+
   private goResult(): void {
     this.screen = 'result';
     this.sfx.wind(0);
+    this.sfx.motor(0);
     const plane = this.kind === 'plane';
     const o = this.outcomeText();
     const dist = plane ? this.flight!.dist : this.voyage!.dist;
@@ -1556,6 +1699,7 @@ export class Game {
         <div class="res-sub">${plane ? t('in the air for {v}', { v: fmtTime(time) }) : t('afloat, drifted {v}', { v: fmtDist(dist) })}</div>
         <h2>${esc(o.head)}</h2>
         <p>${esc(o.sub)}</p>
+        ${this.motorLine()}
         ${isBest ? `<div class="newbest">${prev !== undefined ? t('New best (was {v})!', { v: plane ? fmtDist(prev) : fmtTime(prev) }) : t('New best!')}</div>` : prev !== undefined ? `<div class="oldbest">${t('Best here: {v}', { v: plane ? fmtDist(prev) : fmtTime(prev) })}</div>` : ''}
         ${notes.length ? `<ul class="notes">${notes.map((n) => `<li class="${n.tone}">${esc(t(n.text))}</li>`).join('')}</ul>` : ''}
         <div class="save-box" id="savebox">${this.saveBoxHtml()}</div>
@@ -1651,6 +1795,16 @@ export class Game {
     const f = this.flight!;
     const cam = this.cam;
     if (f.outcome === 'flying') f.advance(dt * this.simSpeed);
+    // the plane got lighter: its balance point moved, so move the paper to match
+    const nc = f.model.com;
+    if (nc[0] !== this.craftCom[0] || nc[1] !== this.craftCom[1] || nc[2] !== this.craftCom[2]) {
+      for (const ch of this.craft!.children) ch.position.add(new THREE.Vector3(this.craftCom[0] - nc[0], this.craftCom[1] - nc[1], this.craftCom[2] - nc[2]));
+      this.craftCom = [...nc];
+    }
+    this.powerFx(f.power, dt, f.outcome === 'flying', (i) => {
+      const d = f.drops.find((q) => q.i === i);
+      return { vel: new THREE.Vector3(...(d?.vel ?? f.vel)), water: false };
+    });
     const [x, y, z] = f.pos;
     const q = f.quat;
     this.craft!.position.set(x, y, z);
@@ -1694,7 +1848,7 @@ export class Game {
     const d = this.$('#w-d'),
       s = this.$('#w-s');
     if (d) d.textContent = fmtDist(f.dist);
-    if (s) s.textContent = `${fmtTime(f.t)} · ${t('{n} m up', { n: Math.max(0, hgt).toFixed(1) })} · ${t('{n} km/h', { n: (sp * 3.6).toFixed(0) })}`;
+    if (s) s.textContent = `${fmtTime(f.t)} · ${t('{n} m up', { n: Math.max(0, hgt).toFixed(1) })} · ${t('{n} km/h', { n: (sp * 3.6).toFixed(0) })}${this.powerHud(f.power)}`;
     this.windHud(f.windAt([0, 0, 0]), ux, uz);
     // finished?
     if (f.outcome !== 'flying') {
@@ -1721,6 +1875,7 @@ export class Game {
     const b = this.boat!;
     const cam = this.cam;
     if (v.outcome === 'floating') v.advance(dt * this.simSpeed);
+    this.powerFx(v.power, dt, v.outcome === 'floating', () => ({ vel: new THREE.Vector3(0, 0, 0), water: true }));
     let sink = 0;
     if (v.outcome !== 'floating') sink = Math.min(0.08, this.endT * 0.03);
     const draft = Math.min(b.D, v.draft);
@@ -1766,7 +1921,7 @@ export class Game {
     if (lbl) lbl.textContent = t('AFLOAT');
     if (d) d.textContent = fmtTime(v.t);
     const full = Math.min(100, Math.round((v.water / Math.max(1e-6, v.capacity + v.water)) * 100));
-    if (s) s.textContent = t('drifted {d} · {full}% full · paper {soak}% soaked', { d: fmtDist(v.dist), full, soak: Math.round(v.soak * 100) });
+    if (s) s.textContent = t('drifted {d} · {full}% full · paper {soak}% soaked', { d: fmtDist(v.dist), full, soak: Math.round(v.soak * 100) }) + this.powerHud(v.power);
     const wv: [number, number, number] = [0, 0, 0];
     this.windHud(this.windFor(wv), 0, 1);
     if (v.outcome !== 'floating') {
@@ -1781,6 +1936,115 @@ export class Game {
       this.endT += dt;
       if (this.endT > 2.6 && this.screen === 'watch') this.goResult();
     }
+  }
+
+  /** spin the propellers, drop parts that came loose, and play what happened */
+  private powerFx(pw: PowerRun | null, dt: number, live: boolean, drop: (i: number) => { vel: THREE.Vector3; water: boolean }): void {
+    this.stepDebris(dt);
+    if (!pw || !this.craft) return;
+    const kit = this.craft.getObjectByName('parts');
+    const left = pw.left;
+    let on = 0;
+    pw.parts.forEach((pt, i) => {
+      const pg = kit?.getObjectByName(`part-${i}`);
+      if (!pg) return;
+      if (pt.kind === 'motor') {
+        const running = pw.on(i);
+        if (running) on++;
+        const prop = pg.getObjectByName('prop');
+        const blur = pg.getObjectByName('blur');
+        if (prop) {
+          if (running) prop.rotation.z += dt * this.simSpeed * 60 * pt.spin * (0.4 + 0.6 * left);
+          prop.visible = pw.state[i] !== 'broken' && !(running && this.simSpeed >= 1);
+        }
+        if (blur) blur.visible = running && this.simSpeed >= 1;
+      }
+      if (!pw.attached(i) && !this.droppedParts.has(i)) {
+        this.droppedParts.add(i);
+        const d = drop(i);
+        this.scene.attach(pg);
+        this.debris.push({ obj: pg, vel: d.vel, spin: (Math.random() - 0.5) * 12, water: d.water, t: 0 });
+        const wires = kit?.getObjectByName('wires');
+        if (wires) wires.visible = false;
+      }
+    });
+    if (this.screen === 'watch' && live) this.sfx.motor(on ? 0.5 + 0.5 * (on / Math.max(1, pw.setup.motors)) : 0, 0.3 + 0.7 * left);
+    else this.sfx.motor(0);
+    // what happened since the last frame
+    const said = new Set<string>();
+    for (; this.lastPowerEv < pw.events.length; this.lastPowerEv++) {
+      const ev = pw.events[this.lastPowerEv];
+      const name = this.partName(ev.i, pw.parts);
+      if (said.has(ev.what)) continue;
+      said.add(ev.what);
+      if (this.screen !== 'watch') continue;
+      switch (ev.what) {
+        case 'loose':
+          this.sfx.tapeTear();
+          this.toast(t('The tape let go: the {part} fell off!', { part: name }));
+          break;
+        case 'broken':
+          this.sfx.snap();
+          this.toast(t('The propeller snapped on the wall!'));
+          break;
+        case 'wet':
+          this.sfx.fizz();
+          this.toast(pw.parts[ev.i].kind === 'battery' ? t('Water reached the battery. It shorted out.') : t('Water got into the {part}. It fizzled out.', { part: name }));
+          break;
+        case 'cut':
+          this.sfx.windDown();
+          break;
+        case 'empty':
+          this.sfx.windDown();
+          this.toast(t('The battery is flat.'));
+          break;
+      }
+    }
+  }
+
+  /** parts that came off fall to the ground, or sink in the water */
+  private stepDebris(dt: number): void {
+    const h = dt * this.simSpeed;
+    for (const d of this.debris) {
+      d.t += h;
+      const o = d.obj;
+      if (d.water) {
+        const lvl = this.city.canal?.level ?? 0;
+        o.position.y = Math.max(lvl - 0.06, o.position.y - h * (o.position.y > lvl ? 0.3 : 0.015));
+        o.rotation.x += h * d.spin * 0.05;
+        if (d.t > 8) o.visible = false;
+        continue;
+      }
+      const g = this.city.ground(o.position.x, o.position.z);
+      const floor = Math.max(g.h, this.city.roofAt(o.position.x, o.position.z)) + 0.004;
+      if (o.position.y <= floor) {
+        o.position.y = floor;
+        continue;
+      }
+      d.vel.multiplyScalar(Math.exp(-h * 1.2));
+      d.vel.y -= 9.81 * h;
+      o.position.addScaledVector(d.vel, h);
+      o.rotation.x += d.spin * h;
+      o.rotation.y += d.spin * 0.7 * h;
+    }
+  }
+
+  /** the motor in the readout under the distance */
+  private powerHud(pw: PowerRun | null): string {
+    if (!pw) return '';
+    if (pw.anyOn) return ` · ${t('battery {n}%', { n: Math.round(pw.left * 100) })}`;
+    return ` · ${this.motorEnd(pw)}`;
+  }
+
+  /** how the motor run ended, in a few words */
+  private motorEnd(pw: PowerRun): string {
+    const what = new Set(pw.events.map((e) => e.what));
+    if (what.has('broken')) return t('prop snapped');
+    if (pw.events.some((e) => e.what === 'loose' && pw.parts[e.i].kind === 'motor')) return t('motor fell off');
+    if (pw.events.some((e) => e.what === 'loose')) return t('battery fell off');
+    if (what.has('wet')) return t('motor got wet');
+    if (what.has('empty')) return t('battery flat');
+    return t('motor off');
   }
 
   private windFor(out: [number, number, number]): [number, number, number] {

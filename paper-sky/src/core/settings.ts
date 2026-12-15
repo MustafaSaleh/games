@@ -1,3 +1,4 @@
+import type { PowerSetup } from '../sim/motor';
 import { load, save } from './storage';
 
 export interface Settings {
@@ -15,9 +16,12 @@ export interface Settings {
   /** last launch spot picked for planes and for boats ('' = the city) */
   planePlace: string;
   boatPlace: string;
+  /** motor setup last used for planes and for boats */
+  planePower: Partial<PowerSetup>;
+  boatPower: Partial<PowerSetup>;
 }
 
-const DEFAULTS: Settings = { music: true, musicVolume: 0.5, sfx: true, sfxVolume: 0.8, track: 'auto', quality: 'medium', paper: 'white', hints: true, lang: '', planePlace: '', boatPlace: '' };
+const DEFAULTS: Settings = { music: true, musicVolume: 0.5, sfx: true, sfxVolume: 0.8, track: 'auto', quality: 'medium', paper: 'white', hints: true, lang: '', planePlace: '', boatPlace: '', planePower: {}, boatPower: {} };
 
 export const settings: Settings = { ...DEFAULTS, ...load<Partial<Settings>>('settings', {}) };
 
