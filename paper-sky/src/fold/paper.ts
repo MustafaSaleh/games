@@ -8,6 +8,8 @@
  * A fold is "bring point A onto point B": the fold line is the perpendicular bisector of AB,
  * everything on A's side (every layer) is reflected across it and stacked on top, in reverse
  * order, like a real valley fold. That is enough for planes, gliders and the boat's hat.
+ * In "flap" mode only the flap you grabbed moves: the topmost piece under A, every piece of
+ * paper joined to it on that side of the line, and anything lying on top of those.
  *
  * Coordinates: the sheet is centred on the origin, 1 unit = the sheet's width, +y = the nose.
  */
@@ -164,12 +166,12 @@ export class Sheet {
   }
 
   /** what a fold bringing a onto b would do, without changing the sheet */
-  preview(a: V2, b: V2): { facets: Facet[]; result: FoldResult } | null {
-    return foldFacets(this.facets, a, b);
+  preview(a: V2, b: V2, mode: FoldMode = 'all'): { facets: Facet[]; result: FoldResult } | null {
+    return foldFacets(this.facets, a, b, mode);
   }
 
-  fold(a: V2, b: V2): FoldResult | null {
-    const r = foldFacets(this.facets, a, b);
+  fold(a: V2, b: V2, mode: FoldMode = 'all'): FoldResult | null {
+    const r = foldFacets(this.facets, a, b, mode);
     if (!r || r.result.moved === 0) return null;
     this.history.push(this.facets);
     this.facets = r.facets;
@@ -221,7 +223,10 @@ export function cloneFacet(f: Facet): Facet {
   return { orig: f.orig.map((p) => [p[0], p[1]] as V2), m: [...f.m] as Aff, layer: f.layer, flipped: f.flipped };
 }
 
-export function foldFacets(facets: Facet[], a: V2, b: V2): { facets: Facet[]; result: FoldResult } | null {
+/** fold every layer on A's side ('all'), or only the flap grabbed at A ('flap') */
+export type FoldMode = 'all' | 'flap';
+
+export function foldFacets(facets: Facet[], a: V2, b: V2, mode: FoldMode = 'all'): { facets: Facet[]; result: FoldResult } | null {
   const dx = b[0] - a[0],
     dy = b[1] - a[1];
   const len = Math.hypot(dx, dy);
@@ -231,21 +236,150 @@ export function foldFacets(facets: Facet[], a: V2, b: V2): { facets: Facet[]; re
   const R = reflection(p, n);
   let top = 0;
   for (const f of facets) top = Math.max(top, f.layer);
+  // split every facet: stay = A's far side, move = A's side
+  const pieces: { f: Facet; stay: V2[] | null; move: V2[] | null }[] = facets.map((f) => {
+    const [neg, pos] = split(f, p, n);
+    return { f, stay: pos, move: neg };
+  });
+  let moving: boolean[] = pieces.map((q) => !!q.move);
+  if (mode === 'flap') moving = flapPieces(pieces, a, p, n);
   const out: Facet[] = [];
   let moved = 0;
-  for (const f of facets) {
-    const [neg, pos] = split(f, p, n);
-    if (pos) out.push({ orig: pos, m: f.m, layer: f.layer, flipped: f.flipped, moved: false, prev: f.layer });
-    if (neg) {
-      moved++;
-      out.push({ orig: neg, m: compose(R, f.m), layer: top + 1 + (top - f.layer), flipped: !f.flipped, moved: true, prev: f.layer });
+  pieces.forEach((q, i) => {
+    const f = q.f;
+    if (!moving[i]) {
+      // a piece on A's side that stays: keep it whole with its other half
+      if (q.move && q.stay) out.push({ orig: f.orig, m: f.m, layer: f.layer, flipped: f.flipped, moved: false, prev: f.layer });
+      else if (q.stay || q.move) out.push({ orig: (q.stay ?? q.move)!, m: f.m, layer: f.layer, flipped: f.flipped, moved: false, prev: f.layer });
+      return;
     }
-  }
+    if (q.stay) out.push({ orig: q.stay, m: f.m, layer: f.layer, flipped: f.flipped, moved: false, prev: f.layer });
+    moved++;
+    out.push({ orig: q.move!, m: compose(R, f.m), layer: top + 1 + (top - f.layer), flipped: !f.flipped, moved: true, prev: f.layer });
+  });
   // compact layer numbers (keep the order)
   const layers = [...new Set(out.map((f) => f.layer))].sort((x, y) => x - y);
   const idx = new Map(layers.map((l, i) => [l, i]));
   for (const f of out) f.layer = idx.get(f.layer)!;
   return { facets: out, result: { p, dir: [-n[1], n[0]], n, moved } };
+}
+
+/**
+ * Which pieces on A's side move when you grab only the flap at A: start from the top piece
+ * under A, add every piece joined to a moving one along an edge that is not on the fold line
+ * (the paper is one sheet), and every piece lying on top of a moving one (it gets carried).
+ */
+function flapPieces(pieces: { f: Facet; move: V2[] | null }[], a: V2, p: V2, n: V2): boolean[] {
+  const N = pieces.length;
+  const moving = new Array<boolean>(N).fill(false);
+  const cur = pieces.map((q) => (q.move ? q.move.map((o) => apply(q.f.m, o)) : null));
+  // the seed: the top piece under A (or the nearest one when A sits on an edge)
+  let seed = -1,
+    best = -Infinity;
+  for (let i = 0; i < N; i++) {
+    const c = cur[i];
+    if (!c) continue;
+    const d = inside(c, a) ? 0 : distToPoly(c, a);
+    if (d > 0.02) continue;
+    const score = pieces[i].f.layer - d * 1000;
+    if (score > best) (best = score), (seed = i);
+  }
+  if (seed < 0) return pieces.map((q) => !!q.move);
+  moving[seed] = true;
+  const onLine = (q: V2) => Math.abs(n[0] * (q[0] - p[0]) + n[1] * (q[1] - p[1])) < 1e-6;
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (let i = 0; i < N; i++) {
+      if (moving[i] || !cur[i]) continue;
+      for (let j = 0; j < N; j++) {
+        if (!moving[j] || !cur[j]) continue;
+        const joined = sharedEdge(pieces[i].move!, pieces[j].move!, (k0, k1) => {
+          // the shared edge where it lies now: a hinge if it sits on the fold line
+          const c0 = apply(pieces[i].f.m, k0),
+            c1 = apply(pieces[i].f.m, k1);
+          return !(onLine(c0) && onLine(c1));
+        });
+        const above = pieces[i].f.layer > pieces[j].f.layer && overlaps(cur[i]!, cur[j]!);
+        if (joined || above) {
+          moving[i] = true;
+          grew = true;
+          break;
+        }
+      }
+    }
+  }
+  return moving;
+}
+
+function distToPoly(poly: V2[], q: V2): number {
+  let d = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const s = poly[i],
+      e = poly[(i + 1) % poly.length];
+    const ex = e[0] - s[0],
+      ey = e[1] - s[1];
+    const L2 = ex * ex + ey * ey || 1e-12;
+    const t = Math.max(0, Math.min(1, ((q[0] - s[0]) * ex + (q[1] - s[1]) * ey) / L2));
+    d = Math.min(d, Math.hypot(q[0] - s[0] - ex * t, q[1] - s[1] - ey * t));
+  }
+  return d;
+}
+
+/** do two polygons (original paper coordinates) share a stretch of edge? `counts` can veto it */
+function sharedEdge(A: V2[], B: V2[], counts: (p0: V2, p1: V2) => boolean): boolean {
+  for (let i = 0; i < A.length; i++) {
+    const a0 = A[i],
+      a1 = A[(i + 1) % A.length];
+    const ex = a1[0] - a0[0],
+      ey = a1[1] - a0[1];
+    const L = Math.hypot(ex, ey);
+    if (L < 1e-7) continue;
+    for (let j = 0; j < B.length; j++) {
+      const b0 = B[j],
+        b1 = B[(j + 1) % B.length];
+      // both ends of B's edge on A's edge line?
+      const c0 = (ex * (b0[1] - a0[1]) - ey * (b0[0] - a0[0])) / L,
+        c1 = (ex * (b1[1] - a0[1]) - ey * (b1[0] - a0[0])) / L;
+      if (Math.abs(c0) > 1e-6 || Math.abs(c1) > 1e-6) continue;
+      const t0 = ((b0[0] - a0[0]) * ex + (b0[1] - a0[1]) * ey) / (L * L),
+        t1 = ((b1[0] - a0[0]) * ex + (b1[1] - a0[1]) * ey) / (L * L);
+      const lo = Math.max(0, Math.min(t0, t1)),
+        hi = Math.min(1, Math.max(t0, t1));
+      if ((hi - lo) * L < 1e-5) continue;
+      const q0: V2 = [a0[0] + ex * lo, a0[1] + ey * lo],
+        q1: V2 = [a0[0] + ex * hi, a0[1] + ey * hi];
+      if (counts(q0, q1)) return true;
+    }
+  }
+  return false;
+}
+
+/** do two convex polygons overlap with some area (not just touch)? separating-axis test */
+function overlaps(A: V2[], B: V2[]): boolean {
+  for (const poly of [A, B])
+    for (let i = 0; i < poly.length; i++) {
+      const s = poly[i],
+        e = poly[(i + 1) % poly.length];
+      const ax = -(e[1] - s[1]),
+        ay = e[0] - s[0];
+      const L = Math.hypot(ax, ay);
+      if (L < 1e-9) continue;
+      const proj = (P: V2[]) => {
+        let lo = Infinity,
+          hi = -Infinity;
+        for (const q of P) {
+          const v = (q[0] * ax + q[1] * ay) / L;
+          lo = Math.min(lo, v);
+          hi = Math.max(hi, v);
+        }
+        return [lo, hi];
+      };
+      const [a0, a1] = proj(A),
+        [b0, b1] = proj(B);
+      if (a1 <= b0 + 1e-6 || b1 <= a0 + 1e-6) return false;
+    }
+  return true;
 }
 
 /** point in convex polygon (either winding) */

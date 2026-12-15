@@ -116,7 +116,7 @@ export function paperMaterial(style: PaperStyle): THREE.MeshStandardMaterial {
 }
 
 /** original paper coords → texture uv (sheet 1 × √2 centred on 0) */
-function uv(p: V2): [number, number] {
+export function uv(p: V2): [number, number] {
   return [p[0] + 0.5, p[1] / Math.SQRT2 + 0.5];
 }
 
@@ -162,10 +162,10 @@ export function flatSheet(facets: Facet[], mat: THREE.Material, zBase = 0): THRE
   return g;
 }
 
-const creaseMat = new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.18 });
+export const creaseMat = new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.18 });
 
 /** clip a convex polygon to x0 ≤ x ≤ x1 */
-function clipX(poly: V2[], x0: number, x1: number): V2[] {
+export function clipX(poly: V2[], x0: number, x1: number): V2[] {
   const clip = (pts: V2[], keep: (p: V2) => number): V2[] => {
     const out: V2[] = [];
     for (let i = 0; i < pts.length; i++) {

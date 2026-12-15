@@ -7,7 +7,8 @@
  * watch (camera only) → result.
  */
 import * as THREE from 'three';
-import { current, Sheet, type V2 } from './fold/paper';
+import { current, Sheet, type FoldMode, type V2 } from './fold/paper';
+import { clampKeel, isHalfDrag, isWingDrag, snapKeel, type WingPose } from './fold/wings';
 import { getRecipe, matchesStep, RECIPES, type PlaneFinish, type Recipe, type ShapeKind } from './fold/recipes';
 import { ENVS, GRAVITY_PRESETS, type Env } from './sim/env';
 import { buildPlane, Flight, planeNotes, SHEET_W, type PlaneModel } from './sim/plane';
@@ -69,6 +70,12 @@ export class Game {
   private trailPts: number[] = [];
 
   private drag: { a: V2; b: V2 | null; id: number } | null = null;
+  /** fold only the flap you grab, not every layer under it */
+  private flap = false;
+  /** planes end with two 3D folds on the desk: pick the wing crease, fold in half, fold the wings */
+  private wingStage: null | 'crease' | 'half' | 'wings' = null;
+  private creaseDrag: number | null = null;
+  private wingDrag: { a: V2; id: number } | null = null;
   private toastTimer = 0;
 
   constructor(
@@ -174,13 +181,56 @@ export class Game {
     this.renderer.setSize(w, h, false);
     this.cam.aspect = w / h;
     this.cam.updateProjectionMatrix();
-    this.desk.resize(w, h);
+    this.fitView();
+  }
+
+  /**
+   * Keep what you are looking at in the part of the screen the panels leave free. On a phone
+   * in portrait the bottom panel covers a third of the screen, so the 3D view (and the desk)
+   * is shifted up into the gap between the top bar and the panel.
+   */
+  private fitView(): void {
+    const w = window.innerWidth,
+      h = window.innerHeight;
+    const rect = (sel: string) => {
+      const el = this.$(sel);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? r : null;
+    };
+    if (this.screen === 'fold') {
+      const t = rect('.fold-top'),
+        b = rect('.fold-bottom');
+      this.desk.padTop = t ? Math.min(0.3, t.bottom / h + 0.015) : 0.18;
+      this.desk.padBottom = b ? Math.min(0.45, (h - b.top) / h + 0.015) : 0.2;
+      this.desk.resize(w, h);
+      return;
+    }
+    let x0 = 0,
+      x1 = w,
+      y0 = 0,
+      y1 = h;
+    const top = rect('.prep-top') ?? rect('.watch-top');
+    if (top) y0 = Math.max(y0, top.bottom);
+    const bottom = this.screen === 'prep' ? rect('.prep') : this.screen === 'aim' ? rect('.aim') : this.screen === 'watch' ? rect('.watch-bottom') : null;
+    if (bottom) {
+      if (bottom.left > w * 0.35 && bottom.width < w * 0.65) x1 = Math.min(x1, bottom.left);
+      else y1 = Math.min(y1, bottom.top);
+    }
+    if (y1 - y0 < h * 0.2 || x1 - x0 < w * 0.25 || this.screen === 'home' || this.screen === 'result') {
+      this.cam.clearViewOffset();
+      return;
+    }
+    const dx = (x0 + x1) / 2 - w / 2,
+      dy = (y0 + y1) / 2 - h / 2;
+    this.cam.setViewOffset(w, h, -dx, -dy, w, h);
   }
 
   // ------------------------------------------------------------ UI plumbing
 
   private render(html: string, cls = ''): void {
     this.ui.innerHTML = `<div class="screen ${cls}">${html}</div><div class="toast" id="toast"></div>`;
+    this.fitView();
   }
 
   private $(sel: string): HTMLElement | null {
@@ -221,7 +271,12 @@ export class Game {
       case 'paper':
         return this.setPaper(arg);
       case 'done-fold':
-        return this.goPrep();
+        return this.nextFromFold();
+      case 'layers':
+        this.flap = !this.flap;
+        this.refreshFold(false);
+        this.toast(this.flap ? 'Now a fold lifts only the flap you grab.' : 'Now a fold takes every layer under your finger.');
+        return;
       case 'refold':
         return this.backToFold();
       case 'env':
@@ -401,6 +456,9 @@ export class Game {
 
   private backToFold(): void {
     this.screen = 'fold';
+    this.wingStage = null;
+    this.desk.showWings(null);
+    this.desk.showCreases(null);
     this.clearCraft();
     this.flight = this.voyage = null;
     this.sfx.wind(0);
@@ -414,8 +472,9 @@ export class Game {
       <div class="fold-bottom">
         <div class="tools">
           <button class="btn small" data-act="undo" id="undo">Undo</button>
-          <button class="btn small" data-act="flip">Turn over</button>
+          <button class="btn small" data-act="flip" id="flip">Turn over</button>
           <button class="btn small" data-act="reset">Start over</button>
+          <button class="btn small" data-act="layers" id="layers"></button>
           <button class="btn small" data-act="showme" id="showme">Show me</button>
           <button class="btn primary" data-act="done-fold" id="donefold">Done</button>
         </div>
@@ -449,35 +508,131 @@ export class Game {
 
   private refreshFold(drawSheet = true): void {
     const step = this.guideStep;
-    if (drawSheet) {
+    const ws = this.wingStage;
+    if (drawSheet && !ws) {
       this.desk.showSheet(this.sheet.facets);
       this.desk.showHint(step ? step.a : null, step?.b);
     }
     const title = this.$('#ftitle'),
       st = this.$('#fstep');
     const n = this.sheet.steps;
-    if (title) title.textContent = this.recipe ? this.recipe.name : this.kind === 'plane' ? 'Freestyle plane' : 'Freestyle boat';
+    const plane = this.kind === 'plane';
+    if (title) title.textContent = this.recipe ? this.recipe.name : plane ? 'Freestyle plane' : 'Freestyle boat';
     if (st) {
-      if (step) st.textContent = `Fold ${n + 1} of ${this.recipe!.steps.length}: ${step.text}`;
-      else if (this.guidedDone) st.textContent = this.kind === 'plane' ? 'Done! Take it to the roof.' : 'A hat! Open it up and take it to the canal.';
+      const cm = `${(this.finish.keel * SHEET_W * 100).toFixed(1)} cm`;
+      if (ws === 'crease') st.textContent = `Wings: drag an orange line to choose where the wings fold (${cm} from the middle). Then drag across to fold it in half.`;
+      else if (ws === 'half') st.textContent = 'Folded in half. Now drag outwards to fold the wings down.';
+      else if (ws === 'wings') st.textContent = 'A plane! Take it to the roof.';
+      else if (step) st.textContent = `Fold ${n + 1} of ${this.recipe!.steps.length}: ${step.text}`;
+      else if (this.guidedDone) st.textContent = plane ? 'Flat folds done! Now fold it in half and make the wings.' : 'A hat! Open it up and take it to the canal.';
       else if (this.recipe) st.textContent = `Off the guide (${n} folds). Undo to get back on it, or carry on freestyle.`;
-      else st.textContent = n ? `${n} fold${n > 1 ? 's' : ''}. Keep going, or tap Done.` : 'Drag a point of the paper to where it should land.';
+      else st.textContent = n ? `${n} fold${n > 1 ? 's' : ''}. Keep going, or ${plane ? 'make the wings' : 'tap Done'}.` : 'Drag a point of the paper to where it should land.';
     }
     const done = this.$('#donefold');
     if (done) {
-      done.textContent = this.kind === 'plane' ? 'To the roof ›' : 'To the canal ›';
-      done.classList.toggle('pulse', this.guidedDone);
-      if (this.recipe && !this.guidedDone && this.offGuideAt < 0) done.setAttribute('disabled', '');
+      done.textContent = !plane ? 'To the canal ›' : ws === 'crease' ? 'Fold in half ›' : ws === 'half' ? 'Fold the wings ›' : ws === 'wings' ? 'To the roof ›' : 'Make the wings ›';
+      done.classList.toggle('pulse', ws === 'wings' || (!ws && this.guidedDone));
+      if (!ws && this.recipe && !this.guidedDone && this.offGuideAt < 0) done.setAttribute('disabled', '');
       else done.removeAttribute('disabled');
     }
     const show = this.$('#showme');
-    if (show) show.style.display = step ? '' : 'none';
+    if (show) show.style.display = step && !ws ? '' : 'none';
     const undo = this.$('#undo');
-    if (undo) (undo as HTMLButtonElement).disabled = n === 0;
+    if (undo) {
+      (undo as HTMLButtonElement).disabled = !ws && n === 0;
+      undo.textContent = ws ? 'Back' : 'Undo';
+    }
+    const flip = this.$('#flip');
+    if (flip) flip.style.display = ws ? 'none' : '';
+    const layers = this.$('#layers');
+    if (layers) {
+      layers.style.display = ws ? 'none' : '';
+      layers.textContent = this.flap ? 'Fold: top flap' : 'Fold: all layers';
+      layers.classList.toggle('on', this.flap);
+    }
+    this.fitView();
+  }
+
+  // ------------------------------------------------------------ wings (planes only)
+
+  private wingPose(half: number, wings: number): WingPose {
+    return { keel: this.finish.keel, dihedral: Math.max(6, this.finish.dihedral), half, wings, topLayer: this.sheet.top };
+  }
+
+  private nextFromFold(): void {
+    if (this.desk.animating) return;
+    if (this.kind !== 'plane') return this.goPrep();
+    if (this.wingStage === null) return this.enterWings();
+    if (this.wingStage === 'crease') return this.foldHalf();
+    if (this.wingStage === 'half') return this.foldWings();
+    this.goPrep();
+  }
+
+  private enterWings(): void {
+    if (this.sheet.bounds().maxX < 0.02 || this.sheet.bounds().minX > -0.02) {
+      this.toast('Your folds already sit on one side of the middle, so it is ready as it is.');
+      return this.goPrep();
+    }
+    this.wingStage = 'crease';
+    this.desk.showHint(null);
+    this.desk.showSheet(this.sheet.facets);
+    this.desk.showCreases(this.finish.keel, this.sheet.facets);
+    this.refreshFold(false);
+    this.sfx.crinkle();
+  }
+
+  private foldHalf(): void {
+    this.wingStage = 'half';
+    this.desk.showCreases(null);
+    this.desk.showWings(this.sheet.facets, this.wingPose(0, 0));
+    this.desk.animateWings(this.wingPose(1, 0), () => this.refreshFold(false));
+    this.sfx.fold();
+    this.refreshFold(false);
+  }
+
+  private foldWings(): void {
+    this.wingStage = 'wings';
+    this.desk.animateWings(this.wingPose(1, 1), () => {
+      this.refreshFold(false);
+      this.sfx.chime(true);
+    });
+    this.sfx.fold();
+    this.refreshFold(false);
+  }
+
+  /** one wing step back */
+  private wingBack(): void {
+    if (this.wingStage === 'wings') {
+      this.wingStage = 'half';
+      this.desk.animateWings(this.wingPose(1, 0), () => this.refreshFold(false));
+    } else if (this.wingStage === 'half') {
+      this.wingStage = 'crease';
+      this.desk.animateWings(this.wingPose(0, 0), () => {
+        this.desk.showWings(null);
+        this.desk.showSheet(this.sheet.facets);
+        this.desk.showCreases(this.finish.keel, this.sheet.facets);
+        this.refreshFold(false);
+      });
+    } else {
+      this.wingStage = null;
+      this.desk.showCreases(null);
+      this.refreshFold();
+      return;
+    }
+    this.sfx.crinkle();
+    this.refreshFold(false);
   }
 
   private foldTool(what: 'undo' | 'flip' | 'reset' | 'showme'): void {
     if (this.desk.animating) return;
+    if (this.wingStage) {
+      if (what === 'undo') return this.wingBack();
+      if (what === 'reset') {
+        this.wingStage = null;
+        this.desk.showWings(null);
+        this.desk.showCreases(null);
+      } else return;
+    }
     if (what === 'undo') {
       this.sheet.undo();
       if (this.offGuideAt >= 0 && this.sheet.steps <= this.offGuideAt) this.offGuideAt = -1;
@@ -507,18 +662,20 @@ export class Game {
     this.mat = paperMaterial(p);
     this.desk.setMaterial(this.mat);
     for (const c of this.ui.querySelectorAll('.chip')) c.classList.toggle('on', (c as HTMLElement).dataset.arg === id);
+    if (this.wingStage === 'half' || this.wingStage === 'wings') this.desk.showWings(this.sheet.facets, this.wingPose(1, this.wingStage === 'wings' ? 1 : 0));
     this.refreshFold();
   }
 
   private doFold(a: V2, b: V2): void {
     const before = this.sheet.steps;
     const step = this.guideStep;
-    const res = this.sheet.fold(a, b);
+    const onGuide = !!step && ((a === step.a && b === step.b) || matchesStep(step, a, b));
+    const res = this.sheet.fold(a, b, this.foldMode(onGuide));
     if (!res) {
       this.refreshFold();
       return;
     }
-    if (step && !(a === step.a && b === step.b) && !matchesStep(step, a, b)) {
+    if (step && !onGuide) {
       this.offGuideAt = before;
       this.toast('That fold is off the guide. Undo to get back on it, or keep going freestyle.', 3800);
     }
@@ -527,11 +684,16 @@ export class Game {
       this.refreshFold();
       if (this.guidedDone) {
         this.sfx.chime(true);
-        this.toast(this.kind === 'plane' ? `${this.recipe!.name} ready!` : 'Paper boat ready!');
+        this.toast(this.kind === 'plane' ? `Flat folds done! Tap "Make the wings" to fold it in half.` : 'Paper boat ready!');
       }
     });
     this.refreshFold(false);
     this.desk.showHint(null);
+  }
+
+  /** the guide's folds always take every layer, like the recipe */
+  private foldMode(onGuide: boolean): FoldMode {
+    return this.flap && !onGuide ? 'flap' : 'all';
   }
 
   private snapPoints(): V2[] {
@@ -570,6 +732,12 @@ export class Game {
     if (this.screen !== 'fold' || this.desk.animating || this.drag) return;
     const p = this.desk.pick(...this.ndc(e));
     if (!p) return;
+    if (this.wingStage) {
+      if (this.wingStage === 'crease' && Math.abs(Math.abs(p[0]) - this.finish.keel) < 0.05) this.creaseDrag = e.pointerId;
+      else if (this.wingStage !== 'wings') this.wingDrag = { a: p, id: e.pointerId };
+      e.preventDefault();
+      return;
+    }
     const step = this.guideStep;
     const a = this.snap(p, 0.06, step ? [step.a] : []);
     if (!this.sheet.covers(p) && a === p) return;
@@ -579,6 +747,17 @@ export class Game {
   }
 
   private onMove(e: PointerEvent): void {
+    if (this.creaseDrag !== null && e.pointerId === this.creaseDrag) {
+      const p = this.desk.pick(...this.ndc(e));
+      if (!p) return;
+      const k = snapKeel(Math.abs(p[0]), this.recipe?.finish?.keel ?? null);
+      if (k !== this.finish.keel) {
+        this.finish = { ...this.finish, keel: clampKeel(k) };
+        this.desk.showCreases(this.finish.keel, this.sheet.facets);
+        this.refreshFold(false);
+      }
+      return;
+    }
     if (!this.drag || e.pointerId !== this.drag.id) return;
     const p = this.desk.pick(...this.ndc(e));
     if (!p) return;
@@ -594,13 +773,29 @@ export class Game {
     const exact = step && matchesStep(step, a, b);
     const fa = exact ? step.a : a,
       fb = exact ? step.b : b;
-    const pv = this.sheet.preview(fa, fb);
+    const pv = this.sheet.preview(fa, fb, this.foldMode(!!exact));
     this.drag.b = b;
     if (!pv || pv.result.moved === 0) this.desk.showGhost(null, null);
     else this.desk.showGhost(pv.facets, pv.result, fa, fb);
   }
 
   private onUp(e: PointerEvent): void {
+    if (this.creaseDrag !== null && e.pointerId === this.creaseDrag) {
+      this.creaseDrag = null;
+      this.sfx.click();
+      return;
+    }
+    if (this.wingDrag && e.pointerId === this.wingDrag.id) {
+      const a = this.wingDrag.a;
+      this.wingDrag = null;
+      const b = this.desk.pick(...this.ndc(e));
+      if (!b || this.desk.animating) return;
+      if (this.wingStage === 'crease' && isHalfDrag(a, b)) this.foldHalf();
+      else if (this.wingStage === 'half' && isWingDrag(a, b)) this.foldWings();
+      else if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 0.05)
+        this.toast(this.wingStage === 'crease' ? 'Drag from one side right across the middle to fold it in half.' : 'Drag from the middle outwards to fold the wings down.');
+      return;
+    }
     if (!this.drag || e.pointerId !== this.drag.id) return;
     const { a, b } = this.drag;
     this.drag = null;
@@ -613,6 +808,8 @@ export class Game {
 
   private cancelDrag(): void {
     this.drag = null;
+    this.creaseDrag = null;
+    this.wingDrag = null;
     this.desk.showGhost(null, null);
     this.charging = null;
   }
@@ -1004,12 +1201,16 @@ export class Game {
         this.craft!.rotation.set((-this.aimAngle * Math.PI) / 180, 0, 0);
         this.craft!.position.z = THROW_POINT[2] - pw * 0.25; // drawn back as you wind up
         cam.position.set(c.x + 0.18, c.y + 0.22, THROW_POINT[2] - 0.95);
-        cam.lookAt(c.x, c.y + Math.tan((this.aimAngle * Math.PI) / 180) * 3, c.z + 6);
+        const ta = Math.tan((this.aimAngle * Math.PI) / 180);
+        // portrait: look nearer, so the plane stays in view above the throw button
+        if (cam.aspect < 1) cam.lookAt(c.x, c.y + ta * 0.8 - 0.05, c.z + 1.6);
+        else cam.lookAt(c.x, c.y + ta * 3, c.z + 6);
       } else {
         this.bob(dt);
         this.craft!.rotation.y = (-this.aimAngle * Math.PI) / 180;
         cam.position.set(c.x + 0.25, c.y + 0.55, c.z - 1.1);
-        cam.lookAt(c.x - Math.sin((this.aimAngle * Math.PI) / 180) * 2, c.y, c.z + 3);
+        if (cam.aspect < 1) cam.lookAt(c.x - Math.sin((this.aimAngle * Math.PI) / 180) * 0.8, c.y, c.z + 1.2);
+        else cam.lookAt(c.x - Math.sin((this.aimAngle * Math.PI) / 180) * 2, c.y, c.z + 3);
       }
     } else if (this.screen === 'watch' || this.screen === 'result') {
       if (this.flight) this.watchPlane(dt);

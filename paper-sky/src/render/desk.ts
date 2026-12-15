@@ -4,8 +4,9 @@
  * animation (the moving flap swings over the fold line on top of the rest).
  */
 import * as THREE from 'three';
-import { compose, reflection, type Facet, type FoldResult, type V2 } from '../fold/paper';
-import { flatSheet, LAYER_Z } from './paperMesh';
+import { compose, current, reflection, type Facet, type FoldResult, type V2 } from '../fold/paper';
+import { wingPoint, type WingPose } from '../fold/wings';
+import { clipX, creaseMat, flatSheet, LAYER_Z, uv } from './paperMesh';
 
 function woodTexture(): THREE.Texture {
   const c = document.createElement('canvas');
@@ -39,6 +40,10 @@ export class Desk {
   private sheetGroup = new THREE.Group();
   private ghostGroup = new THREE.Group();
   private hintGroup = new THREE.Group();
+  private creaseGroup = new THREE.Group();
+  private wingGroup = new THREE.Group();
+  private wing: { geo: THREE.BufferGeometry; lineGeo: THREE.BufferGeometry; flat: number[]; lineFlat: number[]; pose: WingPose } | null = null;
+  private wingAnim: { from: WingPose; to: WingPose; t: number; dur: number; done: () => void } | null = null;
   private anim: { pivot: THREE.Group; axis: THREE.Vector3; t: number; done: () => void } | null = null;
   private ray = new THREE.Raycaster();
   private plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
@@ -70,7 +75,7 @@ export class Desk {
     hemi.position.set(0, 0, 1);
     const key = new THREE.DirectionalLight(0xffffff, 1.8);
     key.position.set(-1.5, 2, 3);
-    s.add(hemi, key, this.sheetGroup, this.ghostGroup, this.hintGroup);
+    s.add(hemi, key, this.sheetGroup, this.ghostGroup, this.hintGroup, this.creaseGroup, this.wingGroup);
     this.hintDot = new THREE.Mesh(new THREE.RingGeometry(0.025, 0.04, 24), new THREE.MeshBasicMaterial({ color: 0xff6a3d, transparent: true, depthTest: false }));
     this.hintDot.renderOrder = 10;
   }
@@ -171,7 +176,139 @@ export class Desk {
   }
 
   get animating(): boolean {
-    return this.anim !== null;
+    return this.anim !== null || this.wingAnim !== null;
+  }
+
+  /** dashed guides on the flat sheet: the centre line and the two wing creases at |x| = keel */
+  showCreases(keel: number | null, facets: Facet[] = []): void {
+    this.clear(this.creaseGroup);
+    if (keel === null) return;
+    let y0 = -0.75,
+      y1 = 0.75;
+    if (facets.length) {
+      y0 = Infinity;
+      y1 = -Infinity;
+      for (const f of facets)
+        for (const p of current(f)) {
+          y0 = Math.min(y0, p[1]);
+          y1 = Math.max(y1, p[1]);
+        }
+    }
+    const line = (x: number, color: number, dash: number) => {
+      const l = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x, y0 - 0.04, 0.06), new THREE.Vector3(x, y1 + 0.04, 0.06)]),
+        new THREE.LineDashedMaterial({ color, dashSize: dash, gapSize: dash * 0.7, depthTest: false, transparent: true }),
+      );
+      l.computeLineDistances();
+      l.renderOrder = 9;
+      this.creaseGroup.add(l);
+    };
+    line(0, 0xffffff, 0.025);
+    line(-keel, 0xff6a3d, 0.035);
+    line(keel, 0xff6a3d, 0.035);
+    // grab handles at the ends of the wing creases
+    for (const x of [-keel, keel]) {
+      const dot = new THREE.Mesh(new THREE.CircleGeometry(0.022, 20), new THREE.MeshBasicMaterial({ color: 0xff6a3d, depthTest: false, transparent: true }));
+      dot.position.set(x, y0 - 0.06, 0.07);
+      dot.renderOrder = 11;
+      this.creaseGroup.add(dot);
+    }
+  }
+
+  /** the sheet in 3D, folded in half and/or with its wings down (see fold/wings.ts) */
+  showWings(facets: Facet[] | null, pose?: WingPose): void {
+    if (!facets || !pose) {
+      this.clear(this.wingGroup);
+      this.wing = null;
+      this.wingAnim = null;
+      this.sheetGroup.visible = true;
+      return;
+    }
+    this.clear(this.wingGroup);
+    const k = pose.keel;
+    const bands: [number, number][] = [
+      [-9, -k],
+      [-k, 0],
+      [0, k],
+      [k, 9],
+    ];
+    const flat: number[] = [],
+      uvs: number[] = [],
+      col: number[] = [],
+      lineFlat: number[] = [];
+    for (const f of facets) {
+      const cur = current(f);
+      const [a, b, c, d, tx, ty] = f.m;
+      const det = a * d - b * c;
+      const toOrig = (p: V2): V2 => {
+        const x = p[0] - tx,
+          y = p[1] - ty;
+        return [(d * x - b * y) / det, (-c * x + a * y) / det];
+      };
+      const shade = f.flipped ? 0.86 : 1;
+      for (const [x0, x1] of bands) {
+        const piece = clipX(cur, x0, x1);
+        if (!piece.length) continue;
+        // nudge points on a band edge into the band, so each lands on the right side of a crease
+        const mid = (Math.max(x0, -2) + Math.min(x1, 2)) / 2;
+        const inBand = (p: V2): V2 => [p[0] + Math.sign(mid - p[0]) * 1e-6, p[1]];
+        for (let i = 1; i < piece.length - 1; i++)
+          for (const j of [0, i, i + 1]) {
+            const q = inBand(piece[j]);
+            flat.push(q[0], q[1], f.layer);
+            const u = uv(toOrig(piece[j]));
+            uvs.push(u[0], u[1]);
+            col.push(shade, shade, shade);
+          }
+        for (let i = 0; i < piece.length; i++) {
+          const A = inBand(piece[i]),
+            B = inBand(piece[(i + 1) % piece.length]);
+          lineFlat.push(A[0], A[1], f.layer + 0.3, B[0], B[1], f.layer + 0.3);
+        }
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(flat.length), 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(lineFlat.length), 3));
+    this.wingGroup.add(new THREE.Mesh(geo, this.mat), new THREE.LineSegments(lineGeo, creaseMat));
+    this.wing = { geo, lineGeo, flat, lineFlat, pose: { ...pose } };
+    this.setWingPose(pose);
+    this.sheetGroup.visible = false;
+  }
+
+  private setWingPose(pose: WingPose): void {
+    const w = this.wing;
+    if (!w) return;
+    w.pose = { ...pose };
+    const put = (src: number[], attr: THREE.BufferAttribute) => {
+      const arr = attr.array as Float32Array;
+      for (let i = 0; i < src.length; i += 3) {
+        const p = wingPoint(src[i], src[i + 1], src[i + 2], pose);
+        arr[i] = p[0];
+        arr[i + 1] = p[1];
+        arr[i + 2] = p[2];
+      }
+      attr.needsUpdate = true;
+    };
+    put(w.flat, w.geo.attributes.position as THREE.BufferAttribute);
+    put(w.lineFlat, w.lineGeo.attributes.position as THREE.BufferAttribute);
+    w.geo.computeVertexNormals();
+    w.geo.computeBoundingSphere();
+    w.lineGeo.computeBoundingSphere();
+    // turn it a little towards you as it stands up, so the 3D shape reads from above
+    const h = Math.max(0, Math.min(1, pose.half));
+    const roll = 0.5 * h * (1 - 0.5 * Math.max(0, Math.min(1, pose.wings)));
+    this.wingGroup.rotation.set(0, roll, 0);
+    this.wingGroup.position.set(0, 0, Math.sin(roll) * 0.55 + 0.02 * h);
+  }
+
+  /** animate from the current pose to `to` */
+  animateWings(to: WingPose, done: () => void, dur = 0.7): void {
+    if (!this.wing) return;
+    this.wingAnim = { from: { ...this.wing.pose }, to: { ...to }, t: 0, dur, done };
   }
 
   /**
@@ -200,6 +337,17 @@ export class Desk {
     this.hintT += dt;
     const s = 1 + 0.25 * Math.sin(this.hintT * 5);
     this.hintDot.scale.setScalar(s);
+    if (this.wingAnim) {
+      const w = this.wingAnim;
+      w.t = Math.min(1, w.t + dt / w.dur);
+      const e = w.t < 0.5 ? 2 * w.t * w.t : 1 - Math.pow(-2 * w.t + 2, 2) / 2;
+      const L = (a: number, b: number) => a + (b - a) * e;
+      this.setWingPose({ ...w.to, half: L(w.from.half, w.to.half), wings: L(w.from.wings, w.to.wings), keel: w.to.keel });
+      if (w.t >= 1) {
+        this.wingAnim = null;
+        w.done();
+      }
+    }
     if (this.anim) {
       const a = this.anim;
       a.t = Math.min(1, a.t + dt / 0.45);

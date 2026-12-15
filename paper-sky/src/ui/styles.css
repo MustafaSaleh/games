@@ -731,3 +731,9 @@ input[type='range'] {
   opacity: 1;
   transform: translate(-50%, 0);
 }
+
+/* the "fold: top flap" toggle when it is on */
+.btn.small.on {
+  background: rgba(255, 106, 61, 0.35);
+  border-color: rgba(255, 106, 61, 0.8);
+}
