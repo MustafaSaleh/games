@@ -54,6 +54,12 @@ export interface PlaneModel {
   parts: Part[];
   /** which parts are still on (a part that came loose adds no mass) */
   kept: boolean[];
+  /** the tip of the nose, ahead of the centre of mass (m) */
+  nose: number;
+  /** layers of paper at the nose (more layers crush less) */
+  noseLayers: number;
+  /** extra air drag from crumpled paper (m², with its drag coefficient) */
+  damageDrag?: number;
 }
 
 const D2R = Math.PI / 180;
@@ -251,6 +257,17 @@ export function buildPlane(sheet: Sheet, finish: PlaneFinish, power: PowerSetup 
     // a folded keel is two layers back to back: count its area once
     panels.push({ r, n, area: g.keel ? area * 0.5 : area, keel: g.keel });
   }
+  // the nose: the front 2 cm of paper, and how many layers it has
+  let noseY = -Infinity;
+  for (const c of ras.cells) noseY = Math.max(noseY, c.y);
+  let nl = 0,
+    nc = 0;
+  for (const c of ras.cells)
+    if (c.y > noseY - 0.1) {
+      nl += c.n;
+      nc++;
+    }
+  const noseLayers = nc ? nl / nc : 1;
   const wingArea = wingCells * ras.dA * s * s * Math.cos(D);
   const span = 2 * wingMaxX * s * Math.cos(D);
   const aspect = wingArea > 0 ? (span * span) / wingArea : 0;
@@ -277,7 +294,120 @@ export function buildPlane(sheet: Sheet, finish: PlaneFinish, power: PowerSetup 
     power,
     parts,
     kept: keep,
+    nose: noseY * s - mz,
+    noseLayers,
   };
+}
+
+/**
+ * Crash damage. Paper bends back up to a small knock; past that, the energy of the speed into
+ * the obstacle (½ m v², only the part straight into it) goes into crushing or bending paper.
+ * Whatever touches first takes it: the nose crumples (more layers crush less, and heavier
+ * paper is stiffer), a wing tip bends up, or a flat side spreads the knock over both wings.
+ * A glancing touch bends; a hard hit head-on crumples; a crumpled nose loses its lift and
+ * drags, so the plane dives; bent tips roll it; past a crushed third it is a wad.
+ */
+export interface Damage {
+  /** nose crushed back (m) */
+  crumple: number;
+  /** nose bent sideways (rad, + = towards the left wing) and down (rad) */
+  yaw: number;
+  droop: number;
+  /** wing tips bent (rad, + = up): left, right */
+  wings: [number, number];
+}
+
+export type DamageLevel = 'none' | 'bent' | 'crumpled' | 'wrecked';
+
+export const NO_DAMAGE: Damage = { crumple: 0, yaw: 0, droop: 0, wings: [0, 0] };
+
+/** what touches first in a hit */
+export type HitPart = 'nose' | 'left' | 'right' | 'flat-top' | 'flat-belly';
+
+export function damageLevel(d: Damage, length: number): DamageLevel {
+  const c = d.crumple / Math.max(0.01, length);
+  const bend = Math.max(Math.abs(d.yaw), Math.abs(d.droop), Math.abs(d.wings[0]), Math.abs(d.wings[1]));
+  if (c > 0.35 || bend > 1.3) return 'wrecked';
+  if (c > 0.08) return 'crumpled';
+  if (c > 0.015 || bend > 0.05) return 'bent';
+  return 'none';
+}
+
+/** air drag of the crushed and bent paper */
+export function damageDrag(d: Damage): number {
+  return d.crumple * 0.035 + (Math.abs(d.wings[0]) + Math.abs(d.wings[1])) * 0.0006 + Math.abs(d.yaw) * 0.0004;
+}
+
+/**
+ * Add one hit to the damage. vn: speed straight into the obstacle (m/s); vt: speed along it;
+ * side: which way the paper is dragged along it, across the plane (+ = towards the left wing).
+ * Returns the energy that went into the paper (J).
+ */
+export function addImpact(m: PlaneModel, d: Damage, part: HitPart, vn: number, vt: number, side: number, soft = 1): number {
+  const pf = Math.pow(m.power.paper / 80, 1.5);
+  const E = 0.5 * m.mass * vn * vn * soft;
+  // up to about 1.5 mJ (under 1 m/s head-on) the paper just springs back
+  const Ea = Math.max(0, E - 0.0015 * pf);
+  if (Ea <= 0) return 0;
+  const L = Math.max(0.05, m.length);
+  if (part === 'nose') {
+    // crushing force of the folded nose: about 3.5 N for four layers of 80 g/m²
+    const Fc = 3.5 * Math.max(0.5, m.noseLayers / 4) * pf;
+    const dc = Math.min(L * 0.7 - d.crumple, Ea / Fc);
+    d.crumple += Math.max(0, dc);
+    // a crushed nose buckles down; dragged along the wall, it bends sideways
+    d.droop = Math.min(0.7, d.droop + (Math.max(0, dc) / L) * 1.6);
+    const slide = vt / Math.max(0.01, Math.hypot(vn, vt));
+    d.yaw = Math.max(-0.6, Math.min(0.6, d.yaw + side * slide * Math.min(0.5, Ea / (0.3 * pf))));
+  } else if (part === 'left' || part === 'right') {
+    const i = part === 'left' ? 0 : 1;
+    d.wings[i] = Math.min(1.5, d.wings[i] + Ea / (0.05 * pf));
+  } else {
+    // flat against it: the knock is spread over both wings, which bend away from it
+    const b = Ea / (0.15 * pf);
+    const sg = part === 'flat-belly' ? 1 : -1;
+    d.wings[0] = Math.max(-1.5, Math.min(1.5, d.wings[0] + sg * b));
+    d.wings[1] = Math.max(-1.5, Math.min(1.5, d.wings[1] + sg * b));
+  }
+  return Ea;
+}
+
+/** the plane as it flies with this damage: crushed panels lose their lift, bent ones point elsewhere */
+export function damagedModel(m: PlaneModel, d: Damage): PlaneModel {
+  const L = Math.max(0.05, m.length);
+  const front = m.nose;
+  const z0 = front - 0.3 * L;
+  const half = Math.max(0.01, m.span / 2);
+  const wrecked = damageLevel(d, L) === 'wrecked';
+  const rot = (n: [number, number, number], ax: 0 | 1 | 2, a: number): [number, number, number] => {
+    if (!a) return n;
+    const c = Math.cos(a),
+      s = Math.sin(a);
+    if (ax === 0) return [n[0], n[1] * c - n[2] * s, n[1] * s + n[2] * c];
+    if (ax === 1) return [n[0] * c + n[2] * s, n[1], -n[0] * s + n[2] * c];
+    return [n[0] * c - n[1] * s, n[0] * s + n[1] * c, n[2]];
+  };
+  const panels = m.panels.map((p) => {
+    let area = p.area;
+    let n = p.n;
+    if (p.r[2] > front - d.crumple) area *= 0.15;
+    const w = Math.max(0, Math.min(1, (p.r[2] - z0) / Math.max(1e-6, front - z0)));
+    if (w > 0) {
+      // a bent nose tip acts like a small front rudder; the keel is the part
+      // that catches the air sideways, and only its tip is really bent
+      n = rot(n, 1, d.yaw * w * (p.keel ? 0.3 * w : 1));
+      n = rot(n, 0, d.droop * w);
+    }
+    if (!p.keel) {
+      const left = p.r[0] > 0;
+      const tip = Math.abs(p.r[0]) / half;
+      const b = d.wings[left ? 0 : 1];
+      if (tip > 0.45 && b) n = rot(n, 2, (left ? 1 : -1) * 0.6 * b * Math.min(1, (tip - 0.45) / 0.3));
+    }
+    if (wrecked) area *= 0.4;
+    return { ...p, area, n };
+  });
+  return { ...m, panels, damageDrag: damageDrag(d) + (wrecked ? 0.004 : 0) };
 }
 
 /** what the world tells the flight */
@@ -365,6 +495,12 @@ export class Flight {
   /** parts that came off: where and how fast they were going (for the pictures) */
   drops: { i: number; pos: [number, number, number]; vel: [number, number, number]; t: number }[] = [];
   private shock = 0;
+  /** what the hits did to the paper so far */
+  damage: Damage = { ...NO_DAMAGE, wings: [0, 0] };
+  /** each hit: when, how fast straight into it, the angle to the surface, what touched first */
+  impacts: { t: number; speed: number; angle: number; part: HitPart; energy: number; ground: boolean }[] = [];
+  /** the plane before any damage (without the parts that came off) */
+  private undamaged: PlaneModel;
 
   constructor(
     public model: PlaneModel,
@@ -375,6 +511,7 @@ export class Flight {
     private remodel?: (kept: boolean[]) => PlaneModel,
   ) {
     this.power = model.power.motors && model.parts.length ? new PowerRun(model.power, model.parts) : null;
+    this.undamaged = model;
     this.pos = [...th.pos];
     this.start = [...th.pos];
     const yaw = Math.atan2(th.dir[0], th.dir[1]); // rotate +Z towards dir
@@ -469,6 +606,14 @@ export class Flight {
       fy -= kd * vby;
       fz -= kd * vbz;
     }
+    // crumpled paper is blunt
+    if (m.damageDrag) {
+      const vv = Math.sqrt(vbx * vbx + vby * vby + vbz * vbz);
+      const kd = 0.5 * rho * vv * m.damageDrag;
+      fx -= kd * vbx;
+      fy -= kd * vby;
+      fz -= kd * vbz;
+    }
     // rotational air damping that thin plates get from their own motion (keeps tumbling sane)
     const damp = 0.5 * rho * Math.sqrt(vbx * vbx + vby * vby + vbz * vbz + 1) * 2e-6;
     mx -= wx * damp;
@@ -520,6 +665,7 @@ export class Flight {
     if (box) {
       if (py0 >= box.max[1] - 0.02) {
         this.pos[1] = box.max[1];
+        this.hit([0, 1, 0], [this.vel[0], this.vel[1], this.vel[2]], true);
         this.outcome = 'roof';
         return;
       }
@@ -539,7 +685,10 @@ export class Flight {
       else if (pz0 > box.max[2]) best = pen[3];
       const ax2 = best[1] as number;
       const vin = Math.abs(this.vel[ax2]);
-      const v0 = [this.vel[0], this.vel[1], this.vel[2]];
+      const v0: [number, number, number] = [this.vel[0], this.vel[1], this.vel[2]];
+      const wn: [number, number, number] = [0, 0, 0];
+      wn[ax2] = best === pen[0] || best === pen[2] ? -1 : 1;
+      if (this.t - this.lastHit > 0.3) this.hit(wn, v0, false);
       this.pos[ax2] = best[2] as number;
       this.vel[ax2] *= -0.15;
       const o = ax2 === 0 ? 2 : 0;
@@ -561,6 +710,8 @@ export class Flight {
     const gr = this.world.ground(this.pos[0], this.pos[2]);
     if (this.pos[1] <= gr.h + 0.015) {
       this.pos[1] = gr.h + 0.015;
+      // landing: water takes the knock; grass softens it
+      if (!gr.water) this.hit([0, 1, 0], [this.vel[0], this.vel[1], this.vel[2]], true, (gr as { lawn?: boolean }).lawn ? 0.5 : 1);
       this.outcome = gr.water ? 'water' : 'ground';
       return;
     }
@@ -569,6 +720,36 @@ export class Flight {
     this.still = sp < 0.05 ? this.still + h : 0;
     if (this.still > 2) this.outcome = 'roof';
     if (this.t > this.maxT) this.outcome = 'timeout';
+  }
+
+  /** a knock against a surface with outward normal wn at velocity v: what touched first, and the damage */
+  private hit(wn: [number, number, number], v: [number, number, number], ground: boolean, soft = 1): void {
+    const vn = -(v[0] * wn[0] + v[1] * wn[1] + v[2] * wn[2]);
+    if (vn <= 0) return;
+    const tv: [number, number, number] = [v[0] + vn * wn[0], v[1] + vn * wn[1], v[2] + vn * wn[2]];
+    const vt = Math.hypot(tv[0], tv[1], tv[2]);
+    const into: [number, number, number] = [-wn[0], -wn[1], -wn[2]];
+    const nose = qrot(this.q, [0, 0, 1], [0, 0, 0]),
+      left = qrot(this.q, [1, 0, 0], [0, 0, 0]),
+      up = qrot(this.q, [0, 1, 0], [0, 0, 0]);
+    const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const cn = dot(nose, into),
+      cl = dot(left, into),
+      cu = dot(up, into);
+    let part: HitPart;
+    if (cn > 0.55) part = 'nose';
+    else if (Math.abs(cl) > 0.6) part = cl > 0 ? 'left' : 'right';
+    else part = cu > 0 ? 'flat-top' : 'flat-belly';
+    const side = vt > 1e-6 ? dot(left, tv) / vt : 0;
+    const m = this.undamaged;
+    const energy = addImpact({ ...m, mass: this.model.mass }, this.damage, part, vn, vt, side, soft);
+    this.impacts.push({ t: this.t, speed: Math.hypot(vn, vt), angle: Math.atan2(vn, vt) / D2R, part, energy, ground });
+    if (energy > 0 && !ground) this.model = damagedModel(this.undamaged, this.damage);
+  }
+
+  /** how bad the damage is */
+  get damageLevel(): DamageLevel {
+    return damageLevel(this.damage, this.undamaged.length);
   }
 
   private stepPower(h: number): void {
@@ -585,11 +766,12 @@ export class Flight {
       if (!this.remodel) continue;
       // the plane is lighter now, and its balance point moves
       const nm = this.remodel(m.parts.map((_, i) => pw.attached(i)));
+      this.undamaged = nm;
       const d = qrot(this.q, [nm.com[0] - m.com[0], nm.com[1] - m.com[1], nm.com[2] - m.com[2]], [0, 0, 0]);
       this.pos[0] += d[0];
       this.pos[1] += d[1];
       this.pos[2] += d[2];
-      this.model = nm;
+      this.model = damageLevel(this.damage, nm.length) === 'none' && !this.damage.crumple ? nm : damagedModel(nm, this.damage);
     }
   }
 

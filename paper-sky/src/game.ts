@@ -12,12 +12,12 @@ import { clampKeel, isHalfDrag, isWingDrag, snapKeel, type WingPose } from './fo
 import { cornerPoints, dropSnap, gridSnap } from './fold/snap';
 import { getRecipe, matchesStep, RECIPES, type PlaneFinish, type Recipe, type ShapeKind } from './fold/recipes';
 import { ENVS, GRAVITY_PRESETS, type Env } from './sim/env';
-import { buildPlane, Flight, planeNotes, SHEET_W, type PlaneModel } from './sim/plane';
+import { buildPlane, Flight, NO_DAMAGE, planeNotes, SHEET_W, type Damage, type DamageLevel, type PlaneModel } from './sim/plane';
 import { buildBoat, Voyage, type BoatModel } from './sim/boat';
 import { City } from './world/layout';
 import { DEFAULT_PLACE, getPlace, placeEnv, placesFor, type Place } from './world/places';
 import { CityView } from './render/cityView';
-import { hullMesh, paperMaterial, PAPERS, partsMesh, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
+import { deformPlane, hullMesh, paperMaterial, PAPERS, partsMesh, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
 import { addedMass, BATTERY_SIZES, clean, grip, MOTOR_COUNTS, MOTOR_PLACES, PAPER_GSMS, paperMass, PART, runTime, staticThrust, TAPE_STRIPS, thrust, type PowerRun, type PowerSetup } from './sim/motor';
 import { Desk } from './render/desk';
 import { Sfx } from './core/sfx';
@@ -33,6 +33,7 @@ const FREE_PLANE: PlaneFinish = { keel: 0.12, dihedral: 8, tail: 8 };
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 const fmtDist = (m: number) => t('{n} m', { n: m < 100 ? m.toFixed(1) : Math.round(m).toString() });
 const fmtTime = (s: number) => (s < 60 ? t('{n} s', { n: s.toFixed(1) }) : `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`);
+const D2R = Math.PI / 180;
 /** small drawings of the "open it up" steps that the flat desk can't fold */
 function openPic(key: string, fill: string, ink: string): string {
   const P = (pts: string, f = fill, extra = '') => `<polygon points="${pts}" fill="${f}" ${extra}/>`;
@@ -112,6 +113,10 @@ export class Game {
   private endT = 0;
   private lastHits = 0;
   private lastBumps = 0;
+  private lastImpacts = 0;
+  private shownDamage: DamageLevel = 'none';
+  /** the plane mesh's nose z, length and span, for denting it */
+  private craftDims: [number, number, number] = [0, 0, 0];
   private lastWater = 0;
   /** power events already shown, parts already dropped, the plane balance the mesh was drawn for */
   private lastPowerEv = 0;
@@ -1308,6 +1313,7 @@ export class Game {
     this.clearCraft();
     this.craft = planeMesh(this.sheet.facets, this.finish, this.model.com, this.mat);
     this.craftCom = [...this.model.com];
+    this.craftDims = [this.model.nose, this.model.length, this.model.span];
     this.addParts(this.model.parts, this.model.com);
     if (keepPos) this.craft.position.copy(keepPos);
     if (keepQ) this.craft.quaternion.copy(keepQ);
@@ -1689,7 +1695,9 @@ export class Game {
   private launch(power: number): void {
     this.screen = 'watch';
     this.endT = 0;
-    this.lastHits = this.lastBumps = 0;
+    this.lastHits = this.lastBumps = this.lastImpacts = 0;
+    this.shownDamage = 'none';
+    if (this.kind === 'plane') this.dent(NO_DAMAGE, 'none');
     this.lastWater = 0;
     this.lastPowerEv = 0;
     this.droppedParts.clear();
@@ -1790,6 +1798,58 @@ export class Game {
     }
   }
 
+  /** bend the plane mesh to match the damage */
+  private dent(d: Damage, level: DamageLevel): void {
+    if (!this.craft || this.kind !== 'plane') return;
+    const [nose, len, span] = this.craftDims;
+    deformPlane(this.craft, { crumple: d.crumple, yaw: d.yaw, droop: d.droop, wings: d.wings, wrecked: level === 'wrecked' }, nose, len, span);
+  }
+
+  /** new knocks since the last frame: dent the paper and say so when it gets worse in the air */
+  private noticeImpacts(f: Flight): void {
+    const fresh = f.impacts.slice(this.lastImpacts);
+    this.lastImpacts = f.impacts.length;
+    const level = f.damageLevel;
+    this.dent(f.damage, level);
+    const rank: DamageLevel[] = ['none', 'bent', 'crumpled', 'wrecked'];
+    if (rank.indexOf(level) <= rank.indexOf(this.shownDamage)) return;
+    this.shownDamage = level;
+    const last = fresh.filter((i) => i.energy > 0).pop();
+    if (!last) return;
+    this.sfx.crinkle();
+    if (last.ground) return; // the landing is told on the result screen
+    if (level === 'wrecked') this.toast(t('Wrecked! The paper crumpled into a wad.'));
+    else if (level === 'crumpled') this.toast(t('Crumpled the nose!'));
+    else if (last.part === 'nose') this.toast(t('Bent the nose. It will curve off course.'));
+    else if (last.part === 'left' || last.part === 'right') this.toast(t('Bent a wing tip. It will drift to one side.'));
+    else this.toast(t('Bent the wings.'));
+  }
+
+  /** one line on the result screen about crash damage */
+  private damageLine(): string {
+    const f = this.flight;
+    if (!f) return '';
+    const hits = f.impacts.filter((i) => i.energy > 0);
+    if (!hits.length) return '';
+    const air = hits.filter((i) => !i.ground);
+    const worst = (air.length ? air : hits).reduce((a, b) => (b.energy > a.energy ? b : a));
+    const v = t('{n} km/h', { n: (worst.speed * 3.6).toFixed(0) });
+    const d = f.damage;
+    const cm = (d.crumple * 100).toFixed(1);
+    const level = f.damageLevel;
+    let text: string;
+    if (!air.length) {
+      if (d.crumple < 0.003) return '';
+      text = t('The nose tip got blunted {cm} cm when it landed at {v}.', { cm, v });
+    } else if (level === 'wrecked') text = t('It hit at {v} and crumpled into a wad of paper.', { v });
+    else if (level === 'crumpled') text = t('It hit nose first at {v}: the nose crumpled {cm} cm and the plane lost its glide.', { v, cm });
+    else if (worst.part === 'nose') text = t('A knock at {v} bent the nose {deg}°, so it curved off course.', { v, deg: Math.round(Math.max(Math.abs(d.yaw), d.droop) / D2R) });
+    else if (worst.part === 'left' || worst.part === 'right') text = t('A knock at {v} bent a wing tip {deg}°, so it drifted to one side.', { v, deg: Math.round(Math.max(...d.wings.map(Math.abs)) / D2R) });
+    else if (level === 'none') return '';
+    else text = t('A flat knock at {v} bent the wings.', { v });
+    return `<p class="motor-line">${esc(text)}</p>`;
+  }
+
   /** one line on the result screen about the motor */
   private motorLine(): string {
     const pw = this.flight?.power ?? this.voyage?.power;
@@ -1832,6 +1892,7 @@ export class Game {
         <div class="res-sub">${plane ? t('in the air for {v}', { v: fmtTime(time) }) : t('afloat, drifted {v}', { v: fmtDist(dist) })}</div>
         <h2>${esc(o.head)}</h2>
         <p>${esc(o.sub)}</p>
+        ${this.damageLine()}
         ${this.motorLine()}
         ${isBest ? `<div class="newbest">${prev !== undefined ? t('New best (was {v})!', { v: plane ? fmtDist(prev) : fmtTime(prev) }) : t('New best!')}</div>` : prev !== undefined ? `<div class="oldbest">${t('Best here: {v}', { v: plane ? fmtDist(prev) : fmtTime(prev) })}</div>` : ''}
         ${notes.length ? `<ul class="notes">${notes.map((n) => `<li class="${n.tone}">${esc(t(n.text))}</li>`).join('')}</ul>` : ''}
@@ -1958,6 +2019,7 @@ export class Game {
       this.lastHits = f.hits;
       this.sfx.thud();
     }
+    if (f.impacts.length > this.lastImpacts) this.noticeImpacts(f);
     // camera: watch only
     const vx = f.vel[0],
       vz = f.vel[2];

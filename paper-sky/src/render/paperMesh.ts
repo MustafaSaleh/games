@@ -254,6 +254,84 @@ export function planeMesh(facets: Facet[], finish: PlaneFinish, com: [number, nu
   return g;
 }
 
+/** what a crash did to a plane, in the shape the mesh needs (see Damage in sim/plane) */
+export interface PlaneDent {
+  crumple: number;
+  yaw: number;
+  droop: number;
+  wings: [number, number];
+  wrecked: boolean;
+}
+
+/** a fixed jitter in [-0.5, 0.5] for a point, so shared corners move together */
+function jitter(x: number, y: number, z: number, k: number): number {
+  const v = Math.sin(x * 1271.1 + y * 3117.7 + z * 747.3 + k * 91.7) * 43758.5453;
+  return v - Math.floor(v) - 0.5;
+}
+
+/**
+ * Bend a plane mesh (from planeMesh) to show crash damage: the nose squashed back and crinkled,
+ * bent sideways or down, the wing tips bent up, or the whole thing screwed up when wrecked.
+ * nose is the z of the nose tip in the mesh, len its length and span its width (metres).
+ * The flat shape is kept, so passing no damage puts it back.
+ */
+export function deformPlane(g: THREE.Group, d: PlaneDent, nose: number, len: number, span: number): void {
+  const zone = Math.min(len * 0.8, d.crumple * 2);
+  const z0 = nose - 0.3 * len;
+  const half = Math.max(0.01, span / 2);
+  for (const ch of g.children) {
+    if (!(ch instanceof THREE.Mesh) && !(ch instanceof THREE.LineSegments)) continue;
+    const geo = (ch as THREE.Mesh).geometry as THREE.BufferGeometry;
+    const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+    if (!geo.userData.flat) geo.userData.flat = Float32Array.from(pos.array as Float32Array);
+    const flat = geo.userData.flat as Float32Array;
+    const out = pos.array as Float32Array;
+    for (let i = 0; i < flat.length; i += 3) {
+      const fx = flat[i],
+        fy = flat[i + 1],
+        fz = flat[i + 2];
+      let x = fx,
+        y = fy,
+        z = fz;
+      // squashed nose: the front `zone` folds into half its length, narrower and crinkled
+      if (zone > 1e-4 && fz > nose - zone) {
+        const s = (fz - (nose - zone)) / zone;
+        z = nose - zone + (fz - (nose - zone)) * 0.5;
+        x = fx * (1 - 0.45 * s) + jitter(fx, fy, fz, 1) * 0.5 * d.crumple * s;
+        y = fy + jitter(fx, fy, fz, 2) * 0.6 * d.crumple * s;
+        z += jitter(fx, fy, fz, 3) * 0.3 * d.crumple * s;
+      }
+      // the front third bends sideways and down, more towards the tip
+      if (fz > z0 && (d.yaw || d.droop)) {
+        const w = Math.min(1, (fz - z0) / Math.max(1e-6, nose - z0));
+        const arm = (z - z0) * w;
+        x += Math.sin(d.yaw) * arm;
+        y -= Math.sin(d.droop) * arm;
+      }
+      // bent wing tips swing up
+      const tip = Math.abs(fx) / half;
+      const b = d.wings[fx > 0 ? 0 : 1];
+      if (b && tip > 0.45) {
+        const arm = (tip - 0.45) * half;
+        y += Math.sin(b) * arm;
+        x -= Math.sign(fx) * (1 - Math.cos(b)) * arm;
+      }
+      // wrecked: screwed up all over
+      if (d.wrecked) {
+        x = x * 0.7 + jitter(fx, fy, fz, 4) * 0.25 * len;
+        y = y * 0.7 + jitter(fx, fy, fz, 5) * 0.2 * len;
+        z = z * 0.75 + jitter(fx, fy, fz, 6) * 0.15 * len;
+      }
+      out[i] = x;
+      out[i + 1] = y;
+      out[i + 2] = z;
+    }
+    pos.needsUpdate = true;
+    if (ch instanceof THREE.Mesh) geo.computeVertexNormals();
+    geo.computeBoundingSphere();
+  }
+}
+
 /** one cross-section of a hull: along (z), keel height and half-width, rim height and half-width */
 interface Station {
   z: number;
