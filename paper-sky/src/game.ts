@@ -17,7 +17,7 @@ import { buildBoat, Voyage, type BoatModel } from './sim/boat';
 import { City } from './world/layout';
 import { DEFAULT_PLACE, getPlace, placeEnv, placesFor, type Place } from './world/places';
 import { CityView } from './render/cityView';
-import { boatMesh, paperMaterial, PAPERS, partsMesh, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
+import { hullMesh, paperMaterial, PAPERS, partsMesh, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
 import { addedMass, BATTERY_SIZES, clean, grip, MOTOR_COUNTS, MOTOR_PLACES, PAPER_GSMS, paperMass, PART, runTime, staticThrust, TAPE_STRIPS, thrust, type PowerRun, type PowerSetup } from './sim/motor';
 import { Desk } from './render/desk';
 import { Sfx } from './core/sfx';
@@ -33,6 +33,52 @@ const FREE_PLANE: PlaneFinish = { keel: 0.12, dihedral: 8, tail: 8 };
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 const fmtDist = (m: number) => t('{n} m', { n: m < 100 ? m.toFixed(1) : Math.round(m).toString() });
 const fmtTime = (s: number) => (s < 60 ? t('{n} s', { n: s.toFixed(1) }) : `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`);
+/** small drawings of the "open it up" steps that the flat desk can't fold */
+function openPic(key: string, fill: string, ink: string): string {
+  const P = (pts: string, f = fill, extra = '') => `<polygon points="${pts}" fill="${f}" ${extra}/>`;
+  const dash = 'stroke-dasharray="3 3" fill="none"';
+  const arrow = (x1: number, y1: number, x2: number, y2: number) => {
+    const a = Math.atan2(y2 - y1, x2 - x1),
+      h = 6;
+    const p1 = `${x2 - h * Math.cos(a - 0.5)},${y2 - h * Math.sin(a - 0.5)}`,
+      p2 = `${x2 - h * Math.cos(a + 0.5)},${y2 - h * Math.sin(a + 0.5)}`;
+    return `<path d="M${x1},${y1} L${x2},${y2} M${p1} L${x2},${y2} L${p2}" fill="none" stroke="#ff6a3d" stroke-width="2.4" stroke-linecap="round"/>`;
+  };
+  let body = '';
+  switch (key) {
+    case 'hat-square':
+      body = P('8,62 50,62 29,32') + P('8,62 50,62 50,70 8,70') + arrow(56, 52, 70, 52) + P('98,14 120,46 98,78 76,46') + `<line x1="98" y1="14" x2="98" y2="78" stroke="${ink}" ${dash}/>`;
+      break;
+    case 'triangle':
+      body = P('60,10 100,50 60,90 20,50', 'none', `stroke="${ink}" ${dash}`) + P('20,50 100,50 60,10') + P('20,50 100,50 60,22', fill, 'opacity="0.75"') + arrow(60, 82, 60, 58);
+      break;
+    case 'square-small':
+      body = P('8,66 52,66 30,40') + arrow(58, 54, 72, 54) + P('98,28 116,46 98,64 80,46') + `<line x1="98" y1="28" x2="98" y2="64" stroke="${ink}" ${dash}/>`;
+      break;
+    case 'boat':
+      body = P('10,48 110,48 86,74 34,74') + P('36,48 84,48 60,14') + arrow(28, 40, 10, 34) + arrow(92, 40, 110, 34);
+      break;
+    case 'sampan-pull':
+      body = P('10,45 22,38 98,38 110,45 98,52 22,52') + arrow(45, 38, 45, 22) + arrow(75, 38, 75, 22) + arrow(45, 52, 45, 68) + arrow(75, 52, 75, 68);
+      break;
+    case 'sampan':
+      body = P('4,40 24,52 96,52 116,40 100,58 20,58') + P('4,40 30,44 30,52 24,52') + P('116,40 90,44 90,52 96,52');
+      break;
+    case 'punt-walls':
+      body = P('20,30 100,30 100,72 20,72') + P('32,40 88,40 88,62 32,62', fill, 'opacity="0.7"') + arrow(26, 51, 26, 36) + arrow(94, 51, 94, 36) + arrow(60, 68, 60, 56);
+      break;
+    case 'punt':
+      body = P('14,40 106,40 100,66 20,66') + P('14,40 106,40 112,32 20,32', fill, 'opacity="0.6"') + P('100,66 106,40 112,32 108,58');
+      break;
+    case 'duck-neck':
+      body = P('20,50 100,50 100,82 20,82') + P('20,50 60,10 100,50') + `<path d="M60,22 L60,40" stroke="#ff6a3d" stroke-width="2" ${dash}/>` + arrow(60, 40, 60, 24);
+      break;
+    default:
+      body = P('20,52 92,52 84,68 30,68') + P('70,52 84,52 80,18 74,18') + P('74,18 82,18 96,24 80,26', fill) + P('94,22 104,24 94,26', '#f08a24');
+  }
+  return `<svg class="open-pic" viewBox="0 0 120 90" aria-hidden="true"><g stroke="${ink}" stroke-width="1.6" stroke-linejoin="round">${body}</g></svg>`;
+}
+
 const fmtCm = (sheetWidths: number) => t('{n} cm', { n: (sheetWidths * SHEET_W * 100).toFixed(1) });
 
 export class Game {
@@ -85,6 +131,8 @@ export class Game {
   private flap = false;
   /** planes end with two 3D folds on the desk: pick the wing crease, fold in half, fold the wings */
   private wingStage: null | 'crease' | 'half' | 'wings' = null;
+  /** boats: which of the recipe's "open it up" pictures is showing (null: still folding) */
+  private openStage: number | null = null;
   private creaseDrag: number | null = null;
   private wingDrag: { a: V2; id: number } | null = null;
   private toastTimer = 0;
@@ -431,16 +479,16 @@ export class Game {
     this.view.setLook('dusk', 0);
     this.sfx.rain(0);
     this.sfx.wind(0);
-    const best = (id: string) => {
+    const best = (id: string, boat = id === 'free-boat') => {
       const keys = Object.keys(bests).filter((k) => k.startsWith(id + ':'));
       if (!keys.length) return '';
       const b = Math.max(...keys.map((k) => bests[k].score));
-      return `<span class="best">${t('Best {v}', { v: id.includes('boat') ? fmtTime(b) : fmtDist(b) })}</span>`;
+      return `<span class="best">${t('Best {v}', { v: boat ? fmtTime(b) : fmtDist(b) })}</span>`;
     };
     const card = (r: Recipe) => `
       <button class="shape" data-act="start" data-kind="${r.kind}" data-arg="${r.id}" style="--c1:${r.colors[0]};--c2:${r.colors[1]}">
-        <b>${esc(t(r.name))}</b><small>${esc(t(r.blurb))}</small>${best(r.id)}
-        <i>${t('{n} folds', { n: r.steps.length })}</i>
+        <b>${esc(t(r.name))}</b><small>${esc(t(r.blurb))}</small>${best(r.id, r.kind === 'boat')}
+        <i>${t('{n} folds', { n: r.steps.filter((s) => !s.turn).length })}</i>
       </button>`;
     const planes = RECIPES.filter((r) => r.kind === 'plane');
     const boats = RECIPES.filter((r) => r.kind === 'boat');
@@ -773,6 +821,8 @@ export class Game {
   private backToFold(): void {
     this.screen = 'fold';
     this.wingStage = null;
+    this.openStage = null;
+    this.desk.showModel(null);
     this.desk.showWings(null);
     this.desk.showCreases(null);
     this.clearCraft();
@@ -785,6 +835,7 @@ export class Game {
         <button class="btn ghost small" data-act="home">${t('‹ Home')}</button>
         <div class="fold-title"><b id="ftitle"></b><span id="fstep"></span></div>
       </div>
+      <div class="open-card" id="opencard" hidden></div>
       <div class="fold-bottom">
         <div class="tools">
           <button class="btn small" data-act="undo" id="undo">${t('Undo')}</button>
@@ -828,8 +879,20 @@ export class Game {
     const step = this.guideStep;
     const ws = this.wingStage;
     if (drawSheet && !ws) {
-      this.desk.showSheet(this.sheet.facets);
-      this.desk.showHint(step ? step.a : null, step?.b);
+      if (this.openStage === null) {
+        this.desk.showSheet(this.sheet.facets);
+        this.desk.showHint(step && !step.turn ? step.a : null, step && !step.turn ? step.b : undefined);
+      }
+    }
+    const open = this.guidedDone ? (this.recipe?.open ?? null) : null;
+    const os = open && this.openStage !== null ? Math.min(this.openStage, open.length - 1) : null;
+    const card = this.$('#opencard');
+    if (card) {
+      if (open && os !== null) {
+        card.hidden = false;
+        card.innerHTML = `${os === open.length - 1 ? '' : openPic(open[os].pic, this.paper.color, this.paper.ink)}<p>${esc(t(open[os].text))}</p>`;
+        card.classList.toggle('last', os === open.length - 1);
+      } else card.hidden = true;
     }
     const title = this.$('#ftitle'),
       st = this.$('#fstep');
@@ -842,8 +905,9 @@ export class Game {
       if (ws === 'crease') st.textContent = t('Wings: drag an orange line to choose where the wings fold ({cm} from the middle). Then drag across to fold it in half.', { cm });
       else if (ws === 'half') st.textContent = t('Folded in half. Now drag outwards to fold the wings down.');
       else if (ws === 'wings') st.textContent = t('A plane! Take it to the roof.');
+      else if (open && os !== null) st.textContent = t('Open it up: {n} of {total}', { n: os + 1, total: open.length });
       else if (step) st.textContent = t('Fold {n} of {total}: {text}', { n: n + 1, total: this.recipe!.steps.length, text: t(step.text) });
-      else if (this.guidedDone) st.textContent = plane ? t('Flat folds done! Now fold it in half and make the wings.') : t('A hat! Open it up and take it to the canal.');
+      else if (this.guidedDone) st.textContent = plane ? t('Flat folds done! Now fold it in half and make the wings.') : open ? t('Flat folds done! Now open it up into a boat.') : t('Done! Take it to the canal.');
       else if (this.recipe) st.textContent = t('Off the guide ({n} folds). Undo to get back on it, or carry on freestyle.', { n });
       else if (!n) st.textContent = t('Drag a point of the paper to where it should land.');
       else if (n === 1) st.textContent = plane ? t('1 fold. Keep going, or make the wings.') : t('1 fold. Keep going, or tap Done.');
@@ -851,7 +915,13 @@ export class Game {
     }
     const done = this.$('#donefold');
     if (done) {
-      done.textContent = !plane ? t('To the canal ›') : ws === 'crease' ? t('Fold in half ›') : ws === 'half' ? t('Fold the wings ›') : ws === 'wings' ? t('To the roof ›') : t('Make the wings ›');
+      done.textContent = !plane
+        ? open && (os === null || os < open.length - 1)
+          ? os === null
+            ? t('Open it up ›')
+            : t('Next ›')
+          : t('To the canal ›')
+        : ws === 'crease' ? t('Fold in half ›') : ws === 'half' ? t('Fold the wings ›') : ws === 'wings' ? t('To the roof ›') : t('Make the wings ›');
       done.classList.toggle('pulse', ws === 'wings' || (!ws && this.guidedDone));
       if (!ws && this.recipe && !this.guidedDone && this.offGuideAt < 0) done.setAttribute('disabled', '');
       else done.removeAttribute('disabled');
@@ -860,14 +930,17 @@ export class Game {
     if (show) show.style.display = step && !ws ? '' : 'none';
     const undo = this.$('#undo');
     if (undo) {
-      (undo as HTMLButtonElement).disabled = !ws && n === 0;
-      undo.textContent = ws ? t('Back') : t('Undo');
+      (undo as HTMLButtonElement).disabled = !ws && os === null && n === 0;
+      undo.textContent = ws || os !== null ? t('Back') : t('Undo');
     }
     const flip = this.$('#flip');
-    if (flip) flip.style.display = ws ? 'none' : '';
+    if (flip) {
+      flip.style.display = ws || os !== null ? 'none' : '';
+      flip.classList.toggle('pulse', !!step?.turn);
+    }
     const layers = this.$('#layers');
     if (layers) {
-      layers.style.display = ws ? 'none' : '';
+      layers.style.display = ws || os !== null ? 'none' : '';
       layers.textContent = this.flap ? t('Fold: top flap') : t('Fold: all layers');
       layers.classList.toggle('on', this.flap);
     }
@@ -882,11 +955,33 @@ export class Game {
 
   private nextFromFold(): void {
     if (this.desk.animating) return;
-    if (this.kind !== 'plane') return this.goPrep();
+    if (this.kind !== 'plane') {
+      const open = this.guidedDone ? this.recipe?.open : undefined;
+      if (open?.length && (this.openStage === null || this.openStage < open.length - 1)) return this.showOpen(this.openStage === null ? 0 : this.openStage + 1);
+      return this.goPrep();
+    }
     if (this.wingStage === null) return this.enterWings();
     if (this.wingStage === 'crease') return this.foldHalf();
     if (this.wingStage === 'half') return this.foldWings();
     this.goPrep();
+  }
+
+  /** boats: one picture of opening the flat folds up; the last one shows the boat itself */
+  private showOpen(i: number | null): void {
+    const open = this.recipe?.open ?? [];
+    this.openStage = i;
+    this.desk.showHint(null);
+    const hs = this.recipe?.hull;
+    if (i !== null && i === open.length - 1 && hs) {
+      const W = SHEET_W;
+      this.desk.showModel(hullMesh(hs.shape, hs.len * W, hs.beam * W, hs.depth * W, this.mat), 1 / W);
+      this.sfx.chime(true);
+    } else {
+      this.desk.showModel(null);
+      this.desk.showSheet(this.sheet.facets);
+      this.sfx.crinkle();
+    }
+    this.refreshFold(false);
   }
 
   private enterWings(): void {
@@ -954,6 +1049,12 @@ export class Game {
         this.desk.showCreases(null);
       } else return;
     }
+    if (this.openStage !== null) {
+      if (what === 'undo') return this.showOpen(this.openStage > 0 ? this.openStage - 1 : null);
+      if (what !== 'reset') return;
+      this.openStage = null;
+      this.desk.showModel(null);
+    }
     if (what === 'undo') {
       this.sheet.undo();
       if (this.offGuideAt >= 0 && this.sheet.steps <= this.offGuideAt) this.offGuideAt = -1;
@@ -963,11 +1064,15 @@ export class Game {
       this.offGuideAt = -1;
       this.sfx.crinkle();
     } else if (what === 'flip') {
-      if (this.recipe && this.offGuideAt < 0) this.offGuideAt = this.sheet.steps;
+      if (this.recipe && this.offGuideAt < 0 && !this.guideStep?.turn) {
+        this.offGuideAt = this.sheet.steps;
+        this.toast(t('That turn is off the guide. Undo to get back on it, or keep going freestyle.'), 3800);
+      }
       this.sheet.flip();
       this.sfx.fold();
     } else if (what === 'showme') {
       const step = this.guideStep;
+      if (step?.turn) return this.foldTool('flip');
       if (step) this.doFold(step.a, step.b);
       return;
     }
@@ -1011,7 +1116,7 @@ export class Game {
       this.refreshFold();
       if (this.guidedDone) {
         this.sfx.chime(true);
-        this.toast(this.kind === 'plane' ? t('Flat folds done! Tap "Make the wings" to fold it in half.') : t('Paper boat ready!'));
+        this.toast(this.kind === 'plane' ? t('Flat folds done! Tap "Make the wings" to fold it in half.') : this.recipe?.open ? t('Flat folds done! Tap "Open it up".') : t('Paper boat ready!'));
       }
     });
     this.refreshFold(false);
@@ -1053,7 +1158,7 @@ export class Game {
   }
 
   private onDown(e: PointerEvent): void {
-    if (this.screen !== 'fold' || this.desk.animating || this.drag) return;
+    if (this.screen !== 'fold' || this.desk.animating || this.drag || this.openStage !== null) return;
     const p = this.desk.pick(...this.ndc(e));
     if (!p) return;
     if (this.wingStage) {
@@ -1214,7 +1319,7 @@ export class Game {
     this.clearCraft();
     const b = this.boat;
     this.craft = new THREE.Group();
-    this.craft.add(b.isBoat ? boatMesh(b.L, b.B, b.D, this.mat) : raftMesh(this.sheet.facets, this.mat));
+    this.craft.add(b.isBoat && b.hull !== 'raft' ? hullMesh(b.hull, b.L, b.B, b.D, this.mat) : raftMesh(this.sheet.facets, this.mat));
     this.addParts(b.parts, [0, 0, 0]);
     this.scene.add(this.craft);
   }
@@ -1227,7 +1332,7 @@ export class Game {
 
   private placeOnCanal(): void {
     if (!this.craft || !this.boat) return;
-    const draft = this.boat.mass / (1000 * 0.7 * this.boat.L * this.boat.B);
+    const draft = this.boat.mass / (1000 * this.boat.fullness * this.boat.L * this.boat.B);
     const c = this.city.canal!,
       st = this.city.boatStart!;
     this.craft.position.set(st.x, c.level - draft + (this.boat.isBoat ? 0 : this.boat.D), st.z);
@@ -1409,8 +1514,16 @@ export class Game {
       const b = this.boat;
       const pct = Math.round(b.quality * 100);
       if (b.isBoat) {
-        items.push({ tone: pct > 85 ? 'good' : 'warn', text: pct > 85 ? t('A proper paper boat ({pct}% neat). Tight folds leak slowly.', { pct }) : t('A proper paper boat ({pct}% neat). Loose folds let water seep in sooner.', { pct }) });
+        const name = t(getRecipe(b.recipeId ?? 'boat')?.name ?? 'Paper Boat');
+        items.push({ tone: pct > 85 ? 'good' : 'warn', text: pct > 85 ? t('Folded as a {name} ({pct}% neat). Tight folds leak slowly.', { name, pct }) : t('Folded as a {name} ({pct}% neat). Loose folds let water seep in sooner.', { name, pct }) });
         items.push({ tone: 'info', text: t('Hull {l} cm long, {b} cm wide, {d} cm deep', { l: (b.L * 100).toFixed(1), b: (b.B * 100).toFixed(1), d: (b.D * 100).toFixed(1) }) });
+        const how: Record<string, string> = {
+          classic: t('The sail in the middle catches the wind and helps it along.'),
+          sampan: t('Covered ends keep spray out. Long and narrow, it rolls more in waves.'),
+          punt: t('Wide and flat: very hard to tip, but slow, and the pinched corners leak.'),
+          duck: t('Short and wide, so it sits steady, but the neck catches the wind and pushes it off course.'),
+        };
+        if (how[b.hull]) items.push({ tone: 'info', text: how[b.hull] });
       } else {
         items.push({ tone: 'bad', text: t('This is not a boat shape, so it floats like a flat raft: low sides, water gets on fast.') });
         items.push({ tone: 'info', text: t('For a real hull, follow the Paper Boat folds.') });

@@ -52,7 +52,7 @@ describe('Arabic', () => {
   const camera = ['Chase camera', 'Side camera', 'Tower camera', 'Follow camera', 'Bridge camera', 'Wide camera behind'];
   const planeNotes = [...planeSrc.matchAll(/text: '([^']+)'/g)].map((m) => m[1]);
   const data = [
-    ...RECIPES.flatMap((r) => [r.name, r.blurb, ...r.steps.map((s) => s.text)]),
+    ...RECIPES.flatMap((r) => [r.name, r.blurb, ...r.steps.map((s) => s.text), ...(r.open ?? []).map((o) => o.text)]),
     ...ENVS.flatMap((e) => [e.name, e.desc]),
     'Your lab',
     'Changed in the weather lab.',

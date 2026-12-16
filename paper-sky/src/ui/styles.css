@@ -936,3 +936,36 @@ input[type='range'] {
 .seg {
   flex-wrap: wrap;
 }
+
+/* boats: the "open it up" pictures over the desk */
+.open-card {
+  position: absolute;
+  left: 50%;
+  top: calc(var(--sat) + 96px);
+  transform: translateX(-50%);
+  width: min(360px, 88vw);
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 248, 235, 0.96);
+  color: #3a2a1d;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  text-align: center;
+  z-index: 3;
+  pointer-events: none;
+}
+.open-card[hidden] {
+  display: none;
+}
+.open-card .open-pic {
+  width: 100%;
+  max-height: 150px;
+}
+.open-card p {
+  margin: 6px 0 0;
+  font-size: 0.95rem;
+  line-height: 1.35;
+}
+.open-card.last {
+  top: auto;
+  bottom: calc(var(--sab) + 150px);
+}

@@ -9,7 +9,7 @@
  */
 import type { Sheet } from '../fold/paper';
 import { footprintIoU } from '../fold/paper';
-import { getRecipe, targetRaster } from '../fold/recipes';
+import { RECIPES, targetRaster, type HullShape, type Recipe } from '../fold/recipes';
 import type { Env } from './env';
 import { Wind } from './env';
 import { SHEET_W } from './plane';
@@ -36,16 +36,26 @@ export interface BoatModel {
   power: PowerSetup;
   /** motors and battery: at = [across, up from the keel, along (+ = bow)] (m) */
   parts: Part[];
+  /** which boat it is: a hull shape, or a flat raft */
+  hull: HullShape | 'raft';
+  /** the recipe it matched best (null for a raft) */
+  recipeId: string | null;
+  /** height of what stands above the rim and catches the wind (sail, neck) (m) */
+  windage: number;
+  /** share of length × beam that floats it */
+  fullness: number;
+  /** water drag against a pointed paper boat */
+  drag: number;
 }
 
 /**
  * Motors are taped to the rim (front, middle on the tall middle triangle, or back), two of them
  * side by side; the battery sits in the middle, halfway up inside the hull.
  */
-export function boatParts(L: number, B: number, D: number, p: PowerSetup, layers: number): Part[] {
+export function boatParts(L: number, B: number, D: number, p: PowerSetup, layers: number, middleUp = 1.6): Part[] {
   if (!p.motors) return [];
   const z = p.place === 'front' ? L * 0.3 : p.place === 'back' ? -L * 0.3 : 0;
-  const y = p.place === 'middle' ? D * 1.6 : D;
+  const y = p.place === 'middle' ? D * middleUp : D;
   // the ends of the hat are many layers thick; the middle triangle is two
   const lay = p.place === 'middle' ? 2 : layers;
   const xs = p.motors === 2 ? [B * 0.3, -B * 0.3] : [0];
@@ -54,10 +64,18 @@ export function boatParts(L: number, B: number, D: number, p: PowerSetup, layers
   return out;
 }
 
+/** the boat recipes, for matching a folded shape */
+const BOATS = (): Recipe[] => RECIPES.filter((r) => r.kind === 'boat' && r.hull);
+
 export function buildBoat(sheet: Sheet, power: PowerSetup = NO_POWER): BoatModel {
   const ras = sheet.raster(1 / 48);
-  const boat = getRecipe('boat')!;
-  const q = footprintIoU(ras, targetRaster(boat, 1 / 48));
+  // the boat design this fold is closest to
+  let best: Recipe | null = null,
+    q = 0;
+  for (const r of BOATS()) {
+    const v = footprintIoU(ras, targetRaster(r, 1 / 48));
+    if (v > q) (q = v), (best = r);
+  }
   let minX = Infinity,
     maxX = -Infinity,
     minY = Infinity,
@@ -76,32 +94,60 @@ export function buildBoat(sheet: Sheet, power: PowerSetup = NO_POWER): BoatModel
   const avgLayers = layers / Math.max(1, ras.cells.length);
   const W = (maxX - minX) * SHEET_W,
     H = (maxY - minY) * SHEET_W;
-  const isBoat = q > 0.72;
+  const isBoat = !!best && q > 0.72;
   const quality = Math.max(0, Math.min(1, (q - 0.55) / 0.43));
   const pm = paperMass(power.paper);
   const soakRate = Math.pow(80 / power.paper, 0.7);
   const ends = Math.max(1, Math.round(avgLayers * 1.5));
-  const withParts = (L: number, B: number, D: number) => {
-    const parts = boatParts(L, B, D, power, ends);
-    return { parts, mass: pm + parts.reduce((a, q) => a + q.mass, 0) };
-  };
-  if (isBoat) {
-    const L = W * 0.92,
-      B = H * 0.55,
-      D = H * 0.3;
-    const wp = withParts(L, B, D);
-    return { L, B, D, mass: wp.mass, quality, leak: 1 + 5 * (1 - quality), offset: cx * SHEET_W * 0.6, isBoat, paperMass: pm, soakRate, power, parts: wp.parts };
+  if (isBoat && best?.hull) {
+    const hs = best.hull;
+    // a fold a little bigger or smaller than the design makes a boat to match
+    const t = targetRaster(best, 1 / 48);
+    let tx0 = Infinity,
+      tx1 = -Infinity,
+      ty0 = Infinity,
+      ty1 = -Infinity;
+    for (const c of t.cells) {
+      tx0 = Math.min(tx0, c.x);
+      tx1 = Math.max(tx1, c.x);
+      ty0 = Math.min(ty0, c.y);
+      ty1 = Math.max(ty1, c.y);
+    }
+    const scale = (W + H) / Math.max(1e-6, (tx1 - tx0 + ty1 - ty0) * SHEET_W);
+    const L = hs.len * SHEET_W * scale,
+      B = hs.beam * SHEET_W * scale,
+      D = hs.depth * SHEET_W * scale;
+    const parts = boatParts(L, B, D, power, ends, hs.shape === 'classic' ? 1.6 : 1);
+    return {
+      L,
+      B,
+      D,
+      mass: pm + parts.reduce((a, p) => a + p.mass, 0),
+      quality,
+      leak: (1 + 5 * (1 - quality)) * hs.leak,
+      offset: cx * SHEET_W * 0.6,
+      isBoat,
+      paperMass: pm,
+      soakRate,
+      power,
+      parts,
+      hull: hs.shape,
+      recipeId: best.id,
+      windage: hs.windage * D,
+      fullness: hs.fullness,
+      drag: hs.drag,
+    };
   }
   // anything else floats like a folded raft: a little rim from the layered edges
   const L = Math.max(0.05, Math.max(W, H)),
     B = Math.max(0.04, Math.min(W, H) * 0.8),
     D = Math.min(0.02, 0.003 + 0.0016 * avgLayers);
-  const wp = withParts(L, B, D);
+  const parts = boatParts(L, B, D, power, ends);
   return {
     L,
     B,
     D,
-    mass: wp.mass,
+    mass: pm + parts.reduce((a, p) => a + p.mass, 0),
     quality: quality * 0.4,
     leak: 3.5,
     offset: cx * SHEET_W * 0.6,
@@ -109,7 +155,12 @@ export function buildBoat(sheet: Sheet, power: PowerSetup = NO_POWER): BoatModel
     paperMass: pm,
     soakRate,
     power,
-    parts: wp.parts,
+    parts,
+    hull: 'raft',
+    recipeId: null,
+    windage: 0.002,
+    fullness: 0.7,
+    drag: 1.2,
   };
 }
 
@@ -186,7 +237,7 @@ export class Voyage {
     const m = this.model;
     let mom = 0;
     for (const p of this.onBoard()) mom += p.mass * p.at[2];
-    return mom / (1000 * 0.7 * ((m.B * m.L ** 3) / 12));
+    return mom / (1000 * m.fullness * ((m.B * m.L ** 3) / 12));
   }
 
   /** height of the weight above the keel (m) */
@@ -201,8 +252,8 @@ export class Voyage {
   get capacity(): number {
     return Math.max(0.001, 1000 * this.waterplane * this.depth - this.mass);
   }
-  private get waterplane(): number {
-    return 0.7 * this.model.L * this.model.B;
+  get waterplane(): number {
+    return this.model.fullness * this.model.L * this.model.B;
   }
   /** hull depth: soaked paper sags */
   get depth(): number {
@@ -287,7 +338,7 @@ export class Voyage {
     const lat = this.x - c.cx;
     const prof = Math.max(0, 1 - (lat / c.hw) ** 2);
     const cur = env.current * (0.35 + 0.85 * prof);
-    const above = Math.max(0, fb) + (m.isBoat ? m.D * 0.9 : 0.002);
+    const above = Math.max(0, fb) + m.windage;
     const mass = this.mass + this.water + 1000 * this.waterplane * d * 0.3; // + water dragged along
     const rwx = this.wv[0] - this.vx,
       rwz = this.wv[2] - this.vz;
@@ -298,7 +349,7 @@ export class Voyage {
     const ux = this.vx,
       uz = this.vz - cur;
     const u = Math.hypot(ux, uz);
-    const wetArea = m.B * d + m.L * d * 0.4;
+    const wetArea = (m.B * d + m.L * d * 0.4) * m.drag;
     fx -= 0.5 * 1000 * 0.9 * wetArea * u * ux;
     fz -= 0.5 * 1000 * 0.9 * wetArea * u * uz;
     // the propellers push along the hull; one stopped on one side turns it

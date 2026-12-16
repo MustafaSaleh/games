@@ -4,7 +4,7 @@
  */
 import * as THREE from 'three';
 import { current, type Facet, type V2 } from '../fold/paper';
-import type { PlaneFinish } from '../fold/recipes';
+import type { HullShape, PlaneFinish } from '../fold/recipes';
 import { mapFlat, SHEET_W } from '../sim/plane';
 import type { Part } from '../sim/motor';
 
@@ -254,8 +254,25 @@ export function planeMesh(facets: Facet[], finish: PlaneFinish, com: [number, nu
   return g;
 }
 
-/** the classic paper boat: pointed hull, open top, a tall triangle in the middle */
-export function boatMesh(L: number, B: number, D: number, mat: THREE.Material): THREE.Group {
+/** one cross-section of a hull: along (z), keel height and half-width, rim height and half-width */
+interface Station {
+  z: number;
+  by: number;
+  bw: number;
+  ry: number;
+  rw: number;
+}
+
+const ORANGE = new THREE.MeshStandardMaterial({ color: 0xf08a24, roughness: 0.6 });
+const INK = new THREE.MeshBasicMaterial({ color: 0x222222 });
+
+/**
+ * The opened boats. Each is built from cross-sections along its length (sides, bottom, and a wall
+ * where an end is square), then its own parts: the classic boat's sail and rim flaps, the
+ * sampan's covered ends, the punt's pinched corners, the duck's neck and head. Sizes in metres:
+ * L along z (+ = bow), B across x, D up y from the keel.
+ */
+export function hullMesh(shape: HullShape, L: number, B: number, D: number, mat: THREE.Material): THREE.Group {
   const pos: number[] = [],
     uvs: number[] = [],
     col: number[] = [];
@@ -270,53 +287,122 @@ export function boatMesh(L: number, B: number, D: number, mat: THREE.Material): 
     tri(a, b, c, shade);
     tri(a, c, d, shade);
   };
+  const hull = (st: Station[], caps = true) => {
+    for (let i = 0; i + 1 < st.length; i++) {
+      const p = st[i],
+        q = st[i + 1];
+      // left and right sides, and the bottom between them
+      quad([p.bw, p.by, p.z], [q.bw, q.by, q.z], [q.rw, q.ry, q.z], [p.rw, p.ry, p.z], 0.95);
+      quad([-q.bw, q.by, q.z], [-p.bw, p.by, p.z], [-p.rw, p.ry, p.z], [-q.rw, q.ry, q.z], 0.95);
+      quad([-p.bw, p.by, p.z], [-q.bw, q.by, q.z], [q.bw, q.by, q.z], [p.bw, p.by, p.z], 0.75);
+    }
+    if (!caps) return;
+    for (const e of [st[0], st[st.length - 1]]) if (e.rw > 1e-6) quad([e.bw, e.by, e.z], [-e.bw, e.by, e.z], [-e.rw, e.ry, e.z], [e.rw, e.ry, e.z], 0.9);
+  };
+  const mirror = (f: (z: number) => Station[]) => {
+    const half = f(1);
+    return [...half.map((h) => ({ ...h, z: -h.z })), ...half.slice(0, -1).reverse()];
+  };
   const hl = L / 2,
-    hb = B / 2,
-    kl = L * 0.3;
-  const bowT = [0, D, hl],
-    sternT = [0, D, -hl];
-  const lF = [hb, D, L * 0.22],
-    lB = [hb, D, -L * 0.22],
-    rF = [-hb, D, L * 0.22],
-    rB = [-hb, D, -L * 0.22];
-  const kF = [0, 0, kl],
-    kB = [0, 0, -kl];
-  const kLf = [hb * 0.55, 0.002, kl * 0.8],
-    kLb = [hb * 0.55, 0.002, -kl * 0.8];
-  const kRf = [-hb * 0.55, 0.002, kl * 0.8],
-    kRb = [-hb * 0.55, 0.002, -kl * 0.8];
-  // sides
-  quad(kLb, kLf, lF, lB, 0.95);
-  quad(kRf, kRb, rB, rF, 0.95);
-  // bottom
-  quad(kLb, kRb, kRf, kLf, 0.75);
-  tri(kLf, kRf, kF, 0.75);
-  tri(kRb, kLb, kB, 0.75);
-  // bow and stern
-  tri(kLf, kF, bowT, 0.9);
-  tri(kF, kRf, bowT, 0.9);
-  tri(kLf, bowT, lF, 1);
-  tri(kRf, rF, bowT, 1);
-  tri(kLb, sternT, kB, 0.9);
-  tri(kB, sternT, kRb, 0.9);
-  tri(kLb, lB, sternT, 1);
-  tri(kRb, sternT, rB, 1);
-  // the sail: two layers
-  const sH = D * 2.1;
-  tri([0.0015, D, -L * 0.26], [0.0015, D, L * 0.26], [0.0015, D + sH, 0], 1);
-  tri([-0.0015, D, L * 0.26], [-0.0015, D, -L * 0.26], [-0.0015, D + sH, 0], 0.92);
-  // inner rim flaps
-  quad(lB, lF, [hb * 0.3, D * 0.75, L * 0.2], [hb * 0.3, D * 0.75, -L * 0.2], 0.85);
-  quad(rF, rB, [-hb * 0.3, D * 0.75, -L * 0.2], [-hb * 0.3, D * 0.75, L * 0.2], 0.85);
+    hb = B / 2;
+  const g = new THREE.Group();
+  let bilgeW = B * 0.6,
+    bilgeL = L * 0.5;
+  if (shape === 'classic') {
+    // the paper boat: a long V-sided hull, pointed ends up at the rim, a two-layer triangle (the
+    // old hat) standing in the middle, and the rim folded in a little on each side
+    hull(
+      mirror(() => [
+        { z: hl, by: D, bw: 0, ry: D, rw: 0 },
+        { z: L * 0.3, by: 0, bw: 0, ry: D, rw: hb * 0.72 },
+        { z: L * 0.22, by: 0, bw: hb * 0.4, ry: D, rw: hb },
+        { z: 0, by: 0, bw: hb * 0.4, ry: D, rw: hb },
+      ]),
+      false,
+    );
+    const sH = Math.max(D * 0.6, L * 0.5 - D);
+    tri([0.0015, D * 0.85, -L * 0.25], [0.0015, D * 0.85, L * 0.25], [0.0015, D + sH, 0], 1);
+    tri([-0.0015, D * 0.85, L * 0.25], [-0.0015, D * 0.85, -L * 0.25], [-0.0015, D + sH, 0], 0.92);
+    quad([hb, D, -L * 0.22], [hb, D, L * 0.22], [hb * 0.35, D * 0.72, L * 0.18], [hb * 0.35, D * 0.72, -L * 0.18], 0.85);
+    quad([-hb, D, L * 0.22], [-hb, D, -L * 0.22], [-hb * 0.35, D * 0.72, -L * 0.18], [-hb * 0.35, D * 0.72, L * 0.18], 0.85);
+  } else if (shape === 'sampan') {
+    // long and low, flat-bottomed, the tips turned up a little and both ends covered
+    const st = mirror(() => [
+      { z: hl, by: D * 0.45, bw: 0, ry: D * 1.15, rw: 0 },
+      { z: L * 0.4, by: D * 0.08, bw: hb * 0.35, ry: D * 1.04, rw: hb * 0.6 },
+      { z: L * 0.25, by: 0, bw: hb * 0.75, ry: D, rw: hb },
+      { z: 0, by: 0, bw: hb * 0.75, ry: D, rw: hb },
+    ]);
+    hull(st, false);
+    for (const k of [1, -1]) {
+      const a = st.find((x) => x.z === k * L * 0.25)!,
+        b = st.find((x) => x.z === k * L * 0.4)!,
+        tip = st[k > 0 ? st.length - 1 : 0];
+      const up = 0.0015;
+      quad([a.rw, a.ry + up, a.z], [b.rw, b.ry + up, b.z], [-b.rw, b.ry + up, b.z], [-a.rw, a.ry + up, a.z], 1);
+      tri([b.rw, b.ry + up, b.z], [0, tip.ry + up, tip.z], [-b.rw, b.ry + up, b.z], 1);
+      // the deck's inner edge
+      quad([a.rw, a.ry, a.z], [-a.rw, a.ry, a.z], [-a.rw * 0.8, a.ry * 0.55, a.z], [a.rw * 0.8, a.ry * 0.55, a.z], 0.8);
+    }
+    bilgeW = B * 0.65;
+    bilgeL = L * 0.45;
+  } else if (shape === 'punt') {
+    // a box: flat bottom, walls leaning out a little, square ends, corners pinched and folded flat
+    hull(
+      mirror(() => [
+        { z: hl, by: D * 0.2, bw: hb * 0.86, ry: D, rw: hb },
+        { z: L * 0.44, by: 0, bw: hb * 0.86, ry: D, rw: hb },
+        { z: 0, by: 0, bw: hb * 0.86, ry: D, rw: hb },
+      ]),
+    );
+    for (const sx of [1, -1])
+      for (const sz of [1, -1]) {
+        const o = 0.0012 * sz;
+        tri([sx * hb * 0.86, D * 0.25, sz * hl + o], [sx * hb, D, sz * hl + o], [sx * hb * 0.45, D, sz * hl + o], 0.82);
+      }
+    bilgeW = B * 0.85;
+    bilgeL = L * 0.82;
+  } else {
+    // the duck: a short, round body with its tail up, a neck standing at the front and a head
+    hull(
+      [
+        { z: -hl, by: D * 0.55, bw: 0, ry: D * 1.25, rw: 0 },
+        { z: -L * 0.33, by: D * 0.1, bw: hb * 0.6, ry: D, rw: hb * 0.85 },
+        { z: 0, by: 0, bw: hb * 0.78, ry: D, rw: hb },
+        { z: L * 0.3, by: D * 0.1, bw: hb * 0.6, ry: D, rw: hb * 0.82 },
+        { z: L * 0.45, by: D * 0.45, bw: hb * 0.2, ry: D, rw: hb * 0.35 },
+        { z: hl, by: D * 0.8, bw: 0, ry: D, rw: 0 },
+      ],
+      false,
+    );
+    const top = D + L * 0.6,
+      nz = L * 0.36;
+    tri([0.0015, D * 0.9, L * 0.12], [0.0015, D * 0.9, L * 0.46], [0.0015, top, nz], 1);
+    tri([-0.0015, D * 0.9, L * 0.46], [-0.0015, D * 0.9, L * 0.12], [-0.0015, top, nz], 0.92);
+    // the head: the tip folded forward
+    tri([0.002, top, nz], [0.002, top - L * 0.16, nz + L * 0.02], [0.002, top - L * 0.06, nz + L * 0.2], 0.9);
+    tri([-0.002, top - L * 0.16, nz + L * 0.02], [-0.002, top, nz], [-0.002, top - L * 0.06, nz + L * 0.2], 0.85);
+    const beak = new THREE.Mesh(new THREE.ConeGeometry(L * 0.025, L * 0.1, 8), ORANGE);
+    beak.rotation.x = Math.PI / 2;
+    beak.position.set(0, top - L * 0.07, nz + L * 0.24);
+    const eye = new THREE.SphereGeometry(L * 0.012, 8, 6);
+    for (const sx of [1, -1]) {
+      const e = new THREE.Mesh(eye, INK);
+      e.position.set(sx * 0.004, top - L * 0.06, nz + L * 0.09);
+      g.add(e);
+    }
+    g.add(beak);
+    bilgeW = B * 0.7;
+    bilgeL = L * 0.5;
+  }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   geo.computeVertexNormals();
-  const g = new THREE.Group();
   g.add(new THREE.Mesh(geo, mat));
   // water inside (scaled by the game)
-  const wgeo = new THREE.PlaneGeometry(B * 0.7, L * 0.55);
+  const wgeo = new THREE.PlaneGeometry(bilgeW, bilgeL);
   wgeo.rotateX(-Math.PI / 2);
   const water = new THREE.Mesh(wgeo, new THREE.MeshStandardMaterial({ color: 0x3f7fa3, transparent: true, opacity: 0.75, roughness: 0.2 }));
   water.name = 'bilge';

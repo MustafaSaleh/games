@@ -61,6 +61,9 @@ export class Desk {
   private hintGroup = new THREE.Group();
   private creaseGroup = new THREE.Group();
   private wingGroup = new THREE.Group();
+  /** a finished 3D model (the opened boat), tilted towards the camera and turning slowly */
+  private modelGroup = new THREE.Group();
+  private modelSpin = new THREE.Group();
   /** faint pencil ticks on the desk around the sheet, every 5%: shown while you drag */
   private gridTicks: THREE.LineSegments;
   private wing: { geo: THREE.BufferGeometry; lineGeo: THREE.BufferGeometry; flat: number[]; lineFlat: number[]; pose: WingPose } | null = null;
@@ -96,7 +99,10 @@ export class Desk {
     hemi.position.set(0, 0, 1);
     const key = new THREE.DirectionalLight(0xffffff, 1.8);
     key.position.set(-1.5, 2, 3);
-    s.add(hemi, key, this.sheetGroup, this.ghostGroup, this.hintGroup, this.creaseGroup, this.wingGroup);
+    s.add(hemi, key, this.sheetGroup, this.ghostGroup, this.hintGroup, this.creaseGroup, this.wingGroup, this.modelGroup);
+    this.modelGroup.rotation.x = 0.62;
+    this.modelGroup.add(this.modelSpin);
+    this.modelGroup.visible = false;
     this.gridTicks = pencilTicks();
     this.gridTicks.visible = false;
     s.add(this.gridTicks);
@@ -147,6 +153,22 @@ export class Desk {
     this.clear(this.sheetGroup);
     this.sheetGroup.add(flatSheet(facets, this.mat));
     this.sheetGroup.visible = true;
+  }
+
+  /** show a model in place of the flat sheet (scaled from metres to sheet widths), or go back to the sheet */
+  showModel(obj: THREE.Object3D | null, scale = 1): void {
+    this.clear(this.modelSpin);
+    if (!obj) {
+      this.modelGroup.visible = false;
+      this.sheetGroup.visible = true;
+      return;
+    }
+    obj.scale.setScalar(scale);
+    this.modelSpin.add(obj);
+    this.modelSpin.rotation.y = -0.6;
+    this.modelGroup.position.set(0, -0.12, 0.05);
+    this.modelGroup.visible = true;
+    this.sheetGroup.visible = false;
   }
 
   /** the result of the fold being dragged, with the fold line and the two points */
@@ -364,6 +386,7 @@ export class Desk {
 
   update(dt: number): void {
     this.hintT += dt;
+    if (this.modelGroup.visible) this.modelSpin.rotation.y += dt * 0.5;
     const s = 1 + 0.25 * Math.sin(this.hintT * 5);
     this.hintDot.scale.setScalar(s);
     if (this.wingAnim) {
