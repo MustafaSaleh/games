@@ -12,6 +12,7 @@ import gameSrc from '../src/game.ts?raw';
 import mainSrc from '../src/main.ts?raw';
 import i18nSrc from '../src/core/i18n.ts?raw';
 import planeSrc from '../src/sim/plane.ts?raw';
+import crowdSrc from '../src/world/crowd.ts?raw';
 
 const H = Math.SQRT2;
 
@@ -49,7 +50,9 @@ describe('folds settle on every 5% of the sheet', () => {
 describe('Arabic', () => {
   const src = [gameSrc, mainSrc, i18nSrc].join('\n');
   const literals = [...src.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*?)\1/g)].map((m) => m[2].replace(/\\'/g, "'"));
-  const camera = ['Chase camera', 'Side camera', 'Tower camera', 'Follow camera', 'Bridge camera', 'Wide camera behind'];
+  const camera = ['Chase camera', 'Side camera', 'Tower camera', 'Follow camera', 'Bridge camera', 'Wide camera behind', 'Friends camera'];
+  // what people in the street shout: the lists inside say(pick(…)) and push({ say: pick(…) })
+  const shouts: string[] = [...crowdSrc.matchAll(/pick\([^,]+,\s*\[([^\]]*)\]/g)].flatMap((m) => [...m[1].matchAll(/'([^']*)'/g)].map((q) => q[1]));
   const planeNotes = [...planeSrc.matchAll(/text: '([^']+)'/g)].map((m) => m[1]);
   const data = [
     ...RECIPES.flatMap((r) => [r.name, r.blurb, ...r.steps.map((s) => s.text), ...(r.open ?? []).map((o) => o.text)]),
@@ -60,6 +63,7 @@ describe('Arabic', () => {
     ...PAPERS.map((p) => p.name),
     ...TRACKS.map((tr) => tr.name),
     ...camera,
+    ...shouts,
     ...planeNotes,
     ...PLACES.flatMap((p) => [p.name, p.where, p.desc, p.waterName, ...(p.arrive ? [p.arrive.head, p.arrive.sub] : [])]),
   ];
@@ -67,6 +71,7 @@ describe('Arabic', () => {
   test('the game asks for a good number of texts', () => {
     expect(literals.length).toBeGreaterThan(150);
     expect(planeNotes.length).toBeGreaterThan(8);
+    expect(shouts.length).toBeGreaterThan(14);
   });
 
   test('every text on screen has an Arabic translation', () => {

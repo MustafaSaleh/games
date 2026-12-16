@@ -2,6 +2,8 @@
 const VERSION = '__VERSION__';
 const CACHE = 'paper-sky-' + VERSION;
 const FILES = __FILES__;
+// the 3D models load on demand and rarely change, so they keep a cache of their own across updates
+const MODELS = 'paper-sky-models-1';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -11,7 +13,7 @@ self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('paper-sky-') && k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('paper-sky-') && k !== CACHE && k !== MODELS).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -39,7 +41,7 @@ self.addEventListener('fetch', (e) => {
         fetch(req).then((r) => {
           if (r.ok) {
             const copy = r.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy));
+            caches.open(new URL(req.url).pathname.includes('/models/') ? MODELS : CACHE).then((c) => c.put(req, copy));
           }
           return r;
         }),

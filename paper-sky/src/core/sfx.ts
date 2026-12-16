@@ -247,6 +247,51 @@ export class Sfx {
     notes.forEach((m, i) => this.tone(440 * Math.pow(2, (m - 69) / 12), t + i * 0.09, 0.5, 0.12, 'triangle'));
   }
 
+  /**
+   * A voice calling out: a buzzy glottal tone through two vowel formants, with a breathy start,
+   * gliding in pitch like "hey!" or "whoa!". loud 0..1, near 0..1 (how close to the camera).
+   */
+  shout(loud: number, near: number, seed: number): void {
+    if (!this.ctx || near <= 0.02) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime + 0.02;
+    const child = seed % 5 === 0;
+    const f0 = (child ? 300 : seed % 2 ? 190 : 125) * (1 + loud * 0.25);
+    const len = 0.28 + loud * 0.18;
+    // vowels: "eh", "oh", "ah"
+    const V = [
+      [530, 1840],
+      [500, 900],
+      [750, 1200],
+    ][seed % 3];
+    const src = ctx.createOscillator();
+    src.type = 'sawtooth';
+    src.frequency.setValueAtTime(f0 * 1.15, t);
+    src.frequency.linearRampToValueAtTime(f0 * 1.35, t + len * 0.35);
+    src.frequency.exponentialRampToValueAtTime(f0 * 0.8, t + len);
+    const g = ctx.createGain();
+    const peak = 0.5 * (0.4 + loud * 0.6) * near;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(peak, t + 0.05);
+    g.gain.setValueAtTime(peak, t + len * 0.6);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    for (const [f, q] of [
+      [V[0], 6],
+      [V[1], 9],
+    ]) {
+      const b = ctx.createBiquadFilter();
+      b.type = 'bandpass';
+      b.frequency.value = f * (child ? 1.2 : 1);
+      b.Q.value = q;
+      src.connect(b).connect(g);
+    }
+    g.connect(this.master);
+    src.start(t);
+    src.stop(t + len + 0.05);
+    // the breathy "h" before it
+    this.burst(t - 0.02, 0.06, 0.05 * near * (0.5 + loud), 'bandpass', 2200, 1);
+  }
+
   click(): void {
     if (!this.ctx) return;
     this.tone(1200, this.ctx.currentTime, 0.03, 0.05, 'square');

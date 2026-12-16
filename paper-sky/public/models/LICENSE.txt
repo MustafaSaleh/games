@@ -1,0 +1,46 @@
+3D models in this folder come from Gobkit free packs (gobkit.com), released under
+CC0 1.0 Universal (public domain): https://creativecommons.org/publicdomain/zero/1.0/
+
+- Office characters: Accountant, CompanyCeo, ItEngineer, OfficeIntern, OfficeManager,
+  Receptionist, SalesRep, SecurityGuard
+- Builders: CraneOperator, LandSurveyor, SiteBricklayer, SiteCarpenter, SiteEngineer,
+  SiteForeman, SitePainter, SiteWelder
+- Animals: SacredIbis, Bunnykit
+- nature.glb: trees, bush, grass, reed, rock, hills and mountains from the Low-Poly Nature Kit
+
+Paper Sky trimmed them for phones: only the animations the game uses, smaller vertex data,
+and the nature models merged into one file sharing one texture.
+
+----- licence text shipped with the packs -----
+
+Creative Commons CC0 1.0 Universal (Public Domain Dedication)
+
+The person who associated a work with this deed has dedicated the work to the
+public domain by waiving all of his or her rights to the work worldwide under
+copyright law, including all related and neighboring rights, to the extent
+allowed by law.
+
+You can copy, modify, distribute and perform the work, even for commercial
+purposes, all without asking permission. No attribution required.
+
+Full text: https://creativecommons.org/publicdomain/zero/1.0/legalcode
+
+Provided by Gobkit — https://gobkit.com
+
+Gobkit Free Low-Poly Nature Kit
+CC0 1.0 Universal (Public Domain Dedication)
+
+To the extent possible under law, Alsomind Tech Co., Ltd. has waived all
+copyright and related or neighboring rights to the 3D models, textures, and
+meshes in this pack ("the Work").
+
+You can copy, modify, distribute, and use the Work, including for commercial
+purposes, all without asking permission and without attribution.
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+Full legal text : https://creativecommons.org/publicdomain/zero/1.0/legalcode
+Plain summary   : https://creativecommons.org/publicdomain/zero/1.0/
+
+More free CC0 characters + one-call generation API:
+  https://gobkit.com/freebies?ref=itchio

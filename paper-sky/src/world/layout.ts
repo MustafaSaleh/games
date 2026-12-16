@@ -14,7 +14,7 @@ export interface Box {
   max: [number, number, number];
   color: number;
   /** tower: a visible launch tier; landmark: a solid tier drawn by its own mesh */
-  kind: 'tower' | 'landmark' | 'building' | 'wall';
+  kind: 'tower' | 'landmark' | 'building' | 'wall' | 'person';
 }
 
 /** a pitched roof on a house: the box it sits on, its height, and which way the ridge runs */

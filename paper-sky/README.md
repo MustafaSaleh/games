@@ -10,9 +10,11 @@ Fold one sheet of paper, then let go and watch.
 - **Straight folds by hand:** while you drag, the point you drop the paper on settles on the nearest 5% of the sheet's width and height (50% is the centre). Near the paper's edges, corners and earlier creases those win over the 5% steps, so a corner lays exactly along an edge. The wing crease on every 5% of the width. Faint pencil marks around the sheet show the steps while you drag.
 - **Motor (optional):** tape a tiny DC motor with a propeller (6 mm, 31 mm prop, about 7 g of push on a fresh cell) and a LiPo battery (20, 50 or 100 mAh) to the plane or the boat: one or two motors, on the nose, middle or tail. The kit adds weight and moves the balance point; push falls as the craft speeds up and as the battery runs down, so the battery size sets how long it runs. Two motors spin opposite ways so their twist cancels; one motor rolls the craft a little. Light (60 g/m²), printer (80) or card (160) paper changes the weight and how fast it soaks.
 - **Tape holds it on:** each part is held by 1 to 3 strips of tape. Thick folds under the tape hold better than a single layer; the motor's shaking, its pull and every knock loosen it, and a part that comes loose falls off (the plane gets lighter and its balance shifts). A tractor prop snaps if the plane hits a wall nose first. On the water, splashes, rain and water inside the hull wet the tape and the parts: a wet motor fizzles out and a wet battery shorts, and you hear it. The prep screen says if the tape looks too weak.
+- **People in the city:** walkers stroll the pavements and quays. When a plane flies close they look round and shout; if it hits one it bounces off and they shout louder. People by the water watch a boat go past, point and jump. A few friends stand with you at the launch spot, cheer the throw and the landing, and the Friends camera keeps them in the picture. Ibises wander by the water and rabbits on the grass.
+- **Nature:** hills, mountains or desert dunes on the horizon, bushes and grass on the lawns, reeds, rocks and mixed trees round the pond.
 - **No control after the throw.** How it flies or floats comes only from your folds and the environment: wind speed and direction, gusts, gravity (Earth, Mars, Moon), air, canal current and rain.
 
-Built the same way as Dust Rally: Vite + TypeScript + three.js, everything procedural (no models or textures to download), music and sounds made live with Web Audio, installable as a PWA.
+Built the same way as Dust Rally: Vite + TypeScript + three.js, the city procedural, music and sounds made live with Web Audio, installable as a PWA. The people, animals and nature are low-poly models from Gobkit's free packs (CC0, public domain; see `public/models/LICENSE.txt`), trimmed for phones: a place loads five characters (about 250 KB each) and one 52 KB nature file, on demand and cached for offline play.
 
 ## How it works
 
@@ -24,6 +26,7 @@ Built the same way as Dust Rally: Vite + TypeScript + three.js, everything proce
 | `src/sim/motor.ts` | The motor kit: part weights, battery run time, push against speed and charge, tape grip (strips, layers, paper, wetness) and the part states (running, loose, prop broken, wet, battery flat). |
 | `src/sim/env.ts` | Weather presets and the lab: wind, direction, gusts (seeded, so the same throw gives the same flight), gravity, air density, current, rain. |
 | `src/world/`, `src/render/` | The city (towers, avenue, side streets, canal with bridges), day / dusk / night looks, the folding desk and paper meshes. |
+| `src/world/crowd.ts`, `src/render/people.ts` | The crowd: where people walk, how they react to the plane or boat (pure and tested), and drawing them with the rigged models and their animations (box stand-ins until a model loads). `src/world/nature.ts` and `src/render/nature.ts` place and draw the nature models. |
 | `src/core/` | Music (4 generated tunes), sound effects, settings and best results (localStorage), the garage (`garage.ts`), and the languages (`i18n.ts`, Arabic in `lang-ar.ts`: English text is the key, and a test checks every on-screen text has its Arabic). |
 
 ## Develop

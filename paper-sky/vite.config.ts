@@ -28,7 +28,10 @@ function serviceWorker(): Plugin {
       const walk = (d: string) => {
         for (const f of readdirSync(d)) {
           const p = join(d, f);
-          if (statSync(p).isDirectory()) walk(p);
+          // the 3D characters load on demand (and are cached as they are used), not up front
+          if (statSync(p).isDirectory()) {
+            if (relative(outDir, p) !== 'models') walk(p);
+          }
           else if (!f.endsWith('.map') && f !== 'sw.js') files.push(relative(outDir, p).split('\\').join('/'));
         }
       };

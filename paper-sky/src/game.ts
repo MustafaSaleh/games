@@ -17,13 +17,16 @@ import { buildBoat, Voyage, type BoatModel } from './sim/boat';
 import { City } from './world/layout';
 import { DEFAULT_PLACE, getPlace, placeEnv, placesFor, type Place } from './world/places';
 import { CityView } from './render/cityView';
+import { PeopleView } from './render/people';
+import { NatureView } from './render/nature';
+import { Crowd, type Shout } from './world/crowd';
 import { deformPlane, hullMesh, paperMaterial, PAPERS, partsMesh, planeMesh, raftMesh, type PaperStyle } from './render/paperMesh';
 import { addedMass, BATTERY_SIZES, clean, grip, MOTOR_COUNTS, MOTOR_PLACES, PAPER_GSMS, paperMass, PART, runTime, staticThrust, TAPE_STRIPS, thrust, type PowerRun, type PowerSetup } from './sim/motor';
 import { Desk } from './render/desk';
 import { Sfx } from './core/sfx';
 import { MusicPlayer, TRACKS, type TrackId } from './core/music';
 import { bests, recordBest, settings, updateSettings } from './core/settings';
-import { applyLang, lang, LANGS, setLang, t, type Lang } from './core/i18n';
+import { applyLang, isRtl, lang, LANGS, setLang, t, type Lang } from './core/i18n';
 import { cleanName, Garage, sheetFromDesign, type Design } from './core/garage';
 
 type Screen = 'home' | 'garage' | 'fold' | 'prep' | 'aim' | 'watch' | 'result';
@@ -89,6 +92,10 @@ export class Game {
   private cam = new THREE.PerspectiveCamera(55, 1, 0.05, 3000);
   private city = new City();
   private view: CityView;
+  /** people and animals in the streets, and the nature props, rebuilt with each place */
+  private crowd!: Crowd;
+  private people!: PeopleView;
+  private nature!: NatureView;
   private sfx = new Sfx();
   private music = new MusicPlayer();
   private clock = new THREE.Clock();
@@ -124,6 +131,8 @@ export class Game {
   private craftCom: [number, number, number] = [0, 0, 0];
   private debris: { obj: THREE.Object3D; vel: THREE.Vector3; spin: number; water: boolean; t: number }[] = [];
   private camMode = 0;
+  /** the friends cheer a moment after the throw */
+  private cheerT = -1;
   private simSpeed = 1;
   private orbit = 0;
   private aimAngle = 6;
@@ -173,6 +182,7 @@ export class Game {
     this.desk = new Desk(this.mat);
     this.view = new CityView(this.city, this.scene);
     this.view.setLook(this.env.tod, this.env.rain);
+    this.makeLife();
     this.scene.add(this.cam);
 
     // a soft blob shadow under the plane / boat
@@ -400,7 +410,7 @@ export class Game {
       case 'go-aim':
         return this.goAim();
       case 'cam':
-        this.camMode = (this.camMode + 1) % 4;
+        this.camMode = (this.camMode + 1) % 5;
         this.updateWatchButtons();
         return;
       case 'speed': {
@@ -1376,9 +1386,39 @@ export class Game {
   private usePlace(p: Place): void {
     if (this.city.place.id === p.id) return;
     this.view.dispose();
+    this.people.dispose();
+    this.nature.dispose();
     this.city = new City(p);
     this.view = new CityView(this.city, this.scene);
     this.view.setLook(this.env.tod, this.env.rain);
+    this.makeLife();
+  }
+
+  /** the crowd, its drawing and the nature props for the current place */
+  private makeLife(): void {
+    const p = this.city.place;
+    this.crowd = new Crowd(this.city, p.seed, p.kind === 'boat' ? 30 : 34);
+    this.people = new PeopleView(this.crowd, p.seed);
+    this.nature = new NatureView(this.city);
+    this.scene.add(this.people.group, this.nature.group);
+  }
+
+  /** show and play what the crowd says */
+  private hear(shouts: Shout[]): void {
+    const cam = this.cam.position;
+    let voices = 0;
+    for (const s of shouts) {
+      const p = this.crowd.people[s.i];
+      if (!p) continue;
+      this.people.say(s.i, t(s.say), isRtl());
+      const d = Math.hypot(p.x - cam.x, p.y - cam.y, p.z - cam.z);
+      const near = Math.max(0, 1 - d / 45);
+      // two voices at a time is plenty; the rest still show their bubble
+      if (near > 0.03 && voices < 2) {
+        this.sfx.shout(s.loud, near, s.i);
+        voices++;
+      }
+    }
   }
 
   private setPlace(id: string): void {
@@ -1702,12 +1742,18 @@ export class Game {
     this.lastPowerEv = 0;
     this.droppedParts.clear();
     this.trailPts = [];
+    this.crowd.reset();
+    this.cheerT = 0.35;
+    const city = this.city,
+      crowd = this.crowd;
+    // people in the street are solid to the plane; the friends beside you are not
+    const world = { ground: (x: number, z: number) => city.ground(x, z), solid: (x: number, y: number, z: number) => city.solid(x, y, z) ?? crowd.solid(x, y, z) };
     if (this.kind === 'plane') {
       const ps = this.powerSetup;
       this.flight = new Flight(
         this.model!,
         this.spotEnv,
-        this.city,
+        world,
         {
           pos: [...this.city.throwPoint],
           dir: [0, 1],
@@ -1741,7 +1787,7 @@ export class Game {
   }
 
   private updateWatchButtons(): void {
-    const names = (this.kind === 'plane' ? ['Chase camera', 'Side camera', 'Tower camera', 'Wide camera behind'] : ['Follow camera', 'Side camera', 'Bridge camera', 'Wide camera behind']).map((n) => t(n));
+    const names = (this.kind === 'plane' ? ['Chase camera', 'Side camera', 'Tower camera', 'Wide camera behind', 'Friends camera'] : ['Follow camera', 'Side camera', 'Bridge camera', 'Wide camera behind', 'Friends camera']).map((n) => t(n));
     const c = this.$('#w-cam'),
       s = this.$('#w-speed');
     if (c) c.textContent = names[this.camMode];
@@ -1760,7 +1806,13 @@ export class Game {
   private outcomeText(): { head: string; sub: string; good: boolean } {
     if (this.flight) {
       const f = this.flight;
-      const hit = !f.hits ? '' : f.hits === 1 ? t('It bumped into a building on the way.') : t('It bumped into buildings {n} times on the way.', { n: f.hits });
+      const walls = f.hits;
+      const hit = [
+        walls <= 0 ? '' : walls === 1 ? t('It bumped into a building on the way.') : t('It bumped into buildings {n} times on the way.', { n: walls }),
+        f.people > 0 ? t('It bumped into someone on the way.') : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
       const sub = (s: string) => (hit ? `${s} ${hit}` : s);
       switch (f.outcome) {
         case 'roof': {
@@ -1960,8 +2012,26 @@ export class Game {
       if (this.flight) this.watchPlane(dt);
       else if (this.voyage) this.watchBoat(dt);
     }
+    this.liveCrowd(dt);
+    this.people.update(dt, cam.position);
+    this.nature.sync(this.scene.fog as THREE.Fog | null, this.env.tod === 'night');
     this.view.update(dt, cam.position);
     this.renderer.render(this.scene, cam);
+  }
+
+  /** move the crowd and let it react to the plane or boat in the air or on the water */
+  private liveCrowd(dt: number): void {
+    const f = this.flight,
+      v = this.voyage;
+    const watching = this.screen === 'watch' || this.screen === 'result';
+    if (watching && this.cheerT > 0) {
+      this.cheerT -= dt;
+      if (this.cheerT <= 0) this.hear(this.crowd.launch());
+    }
+    let craft: Parameters<Crowd['update']>[1] = null;
+    if (watching && f) craft = { kind: 'plane', pos: [f.pos[0], f.pos[1], f.pos[2]], live: f.outcome === 'flying' };
+    else if (watching && v) craft = { kind: 'boat', pos: [v.x, this.city.canal!.level, v.z], live: v.outcome === 'floating' };
+    this.hear(this.crowd.update(dt * (watching ? Math.min(this.simSpeed, 4) : 1), craft));
   }
 
   /** the boat before launch: just rocking on the water */
@@ -2030,16 +2100,18 @@ export class Game {
     if (this.camMode === 0) want.set(x - ux * 1.3, y + 0.42, z - uz * 1.3);
     else if (this.camMode === 1) want.set(x + uz * 2.6, y + 0.5, z - ux * 2.6);
     else if (this.camMode === 3) this.behind(want, 0.34, 0.11);
+    else if (this.camMode === 4) this.friendsView(want);
     else {
       const tp = this.city.throwPoint;
       want.set(tp[0] + 1.5, tp[1] + 1.8, tp[2] - 2.5);
     }
     want.y = Math.max(want.y, gy + 0.25);
-    if (this.camMode === 2) cam.position.copy(want);
+    if (this.camMode === 2 || this.camMode === 4) cam.position.copy(want);
     else cam.position.lerp(want, 1 - Math.exp(-dt * 5));
     if (this.camMode === 3) cam.position.copy(want);
     cam.lookAt(x, y + (this.camMode === 3 ? 0.02 : 0), z);
-    cam.fov = this.camMode === 2 ? Math.max(8, Math.min(55, 400 / Math.max(1, Math.hypot(x - want.x, y - want.y, z - want.z)))) : this.camMode === 3 ? 88 : 55;
+    if (this.camMode === 4) this.friendsLook(x, y, z);
+    cam.fov = this.camMode === 2 ? Math.max(8, Math.min(55, 400 / Math.max(1, Math.hypot(x - want.x, y - want.y, z - want.z)))) : this.camMode === 3 ? 88 : this.camMode === 4 ? 70 : 55;
     cam.updateProjectionMatrix();
     // HUD
     const d = this.$('#w-d'),
@@ -2052,6 +2124,7 @@ export class Game {
       if (this.endT === 0) {
         if (f.outcome === 'water') this.sfx.splash(false);
         else this.sfx.land();
+        this.hear(this.crowd.finish(this.outcomeText().good));
         const b = this.$('#w-banner');
         if (b) {
           b.textContent = this.outcomeText().head;
@@ -2107,17 +2180,18 @@ export class Game {
       // behind the stern along the heading, level with the water (not rolling with the hull)
       const hb = v.heading;
       want.set(v.x - Math.sin(hb) * 0.36, this.city.canal!.level + 0.16, v.z - Math.cos(hb) * 0.36);
-    }
+    } else if (this.camMode === 4) this.friendsView(want);
     else {
       // the nearest bridge ahead, looking down
       const bz = Math.ceil((v.z + 4) / 90) * 90;
       want.set(this.city.canal!.cx, this.city.canal!.level + 6.5, bz);
     }
-    if (this.camMode === 2) cam.position.copy(want);
+    if (this.camMode === 2 || this.camMode === 4) cam.position.copy(want);
     else cam.position.lerp(want, 1 - Math.exp(-dt * 3));
     if (this.camMode === 3) cam.position.lerp(want, 1 - Math.exp(-dt * 12));
     cam.lookAt(v.x, this.city.canal!.level + 0.03, v.z + (this.camMode === 0 ? 0.3 : 0));
-    const fov = this.camMode === 3 ? 88 : 55;
+    if (this.camMode === 4) this.friendsLook(v.x, this.city.canal!.level, v.z);
+    const fov = this.camMode === 3 ? 88 : this.camMode === 4 ? 70 : 55;
     if (cam.fov !== fov) {
       cam.fov = fov;
       cam.updateProjectionMatrix();
@@ -2135,6 +2209,7 @@ export class Game {
     if (v.outcome !== 'floating') {
       if (this.endT === 0) {
         this.sfx.splash(true);
+        this.hear(this.crowd.finish(this.outcomeText().good));
         const bn = this.$('#w-banner');
         if (bn) {
           bn.textContent = this.outcomeText().head;
@@ -2144,6 +2219,46 @@ export class Game {
       this.endT += dt;
       if (this.endT > 2.6 && this.screen === 'watch') this.goResult();
     }
+  }
+
+  /** a wide camera behind the friends at the launch spot, so they are in the picture as they watch */
+  private friendsView(out: THREE.Vector3): void {
+    const fr = this.crowd.people.filter((p) => p.role === 'friend');
+    if (!fr.length) {
+      const tp = this.city.throwPoint;
+      out.set(tp[0], tp[1] + 1, tp[2] - 4);
+      return;
+    }
+    let x = 0,
+      y = 0,
+      z = 0;
+    for (const p of fr) {
+      x += p.x;
+      y += p.y;
+      z += p.z;
+    }
+    x /= fr.length;
+    y /= fr.length;
+    z /= fr.length;
+    if (this.kind === 'plane') out.set(x + 0.8, y + 2.3, z - 4.2);
+    else {
+      // on the quay behind them, looking out over the water
+      const c = this.city.canal!;
+      const side = Math.sign(x - c.cx) || 1;
+      out.set(x + side * 3.2, y + 3.2, z - 3.5);
+    }
+  }
+
+  /** look between the friends and the craft, so both stay in frame until it is far away */
+  private friendsLook(x: number, y: number, z: number): void {
+    const cam = this.cam;
+    const fr = this.crowd.people.filter((p) => p.role === 'friend');
+    const f = fr[0];
+    if (!f) return cam.lookAt(x, y, z);
+    const d = Math.hypot(x - cam.position.x, z - cam.position.z);
+    // close by: aim between them and the craft; far off: at the craft, with the friends low in frame
+    const k = Math.min(1, Math.max(0.35, d / 40));
+    cam.lookAt(f.x + (x - f.x) * k, f.y + 1.2 + (y - f.y - 1.2) * k, f.z + (z - f.z) * k);
   }
 
   /** a wide camera fixed behind and a little above the plane's tail, turning with it but kept upright */

@@ -479,6 +479,9 @@ export class Flight {
   /** how long before it counts as still flying (s) */
   maxT = 150;
   hits = 0;
+  /** times it bumped into a person */
+  people = 0;
+  private lastPerson = -1;
   maxDist = 0;
   /** horizontal distance from the throw point */
   dist = 0;
@@ -662,7 +665,34 @@ export class Flight {
 
     // buildings: push out, lose most of the speed, keep falling
     const box = this.world.solid(this.pos[0], this.pos[1], this.pos[2]);
-    if (box) {
+    if (box && (box as { kind?: string }).kind === 'person') {
+      // a person: soft, and they flinch, so it glances off sideways and drops
+      const cxp = (box.min[0] + box.max[0]) / 2,
+        czp = (box.min[2] + box.max[2]) / 2;
+      let nx = this.pos[0] - cxp,
+        nz = this.pos[2] - czp;
+      const nl = Math.hypot(nx, nz) || 1;
+      nx /= nl;
+      nz /= nl;
+      const v0: [number, number, number] = [this.vel[0], this.vel[1], this.vel[2]];
+      if (this.t - this.lastPerson > 0.4) {
+        this.hit([nx, 0, nz], v0, false, 0.35);
+        this.people++;
+      }
+      this.lastPerson = this.t;
+      const hw = (box.max[0] - box.min[0]) / 2 + 0.03;
+      this.pos[0] = cxp + nx * hw * 1.42;
+      this.pos[2] = czp + nz * hw * 1.42;
+      const vn = this.vel[0] * nx + this.vel[2] * nz;
+      if (vn < 0) {
+        this.vel[0] -= 1.3 * vn * nx;
+        this.vel[2] -= 1.3 * vn * nz;
+      }
+      this.vel[0] *= 0.4;
+      this.vel[2] *= 0.4;
+      this.vel[1] = Math.min(this.vel[1], 0) * 0.5;
+      this.w[1] += 6 * Math.sin(this.t * 11.3);
+    } else if (box) {
       if (py0 >= box.max[1] - 0.02) {
         this.pos[1] = box.max[1];
         this.hit([0, 1, 0], [this.vel[0], this.vel[1], this.vel[2]], true);
